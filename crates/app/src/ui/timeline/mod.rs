@@ -42,6 +42,7 @@ pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
                 Pos2::new(full_rect.left() + HEADER_WIDTH, full_rect.top() + RULER_HEIGHT),
                 full_rect.max,
             );
+            app.timeline_viewport_width = tracks_rect.width();
             let canvas_rect = Rect::from_min_max(ruler_rect.min, tracks_rect.max);
             let response = ui.interact(
                 canvas_rect,
@@ -55,7 +56,7 @@ pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
             // Mouse wheel handling:
             // - Over timestamp ruler (or Ctrl + Wheel anywhere in timeline): zoom anchored at cursor
             // - Over timeline tracks: horizontal/vertical scroll
-            let (hover_pos, scroll_delta, ctrl, shift) = ctx.input(|i| {
+            let (hover_pos, scroll_delta, ctrl, shift, zoom_delta) = ctx.input(|i| {
                 let raw = i.raw_scroll_delta;
                 let smooth = i.smooth_scroll_delta;
                 let delta = if raw.length_sq() > 0.0 { raw } else { smooth };
@@ -64,15 +65,24 @@ pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
                     delta,
                     i.modifiers.ctrl,
                     i.modifiers.shift,
+                    i.zoom_delta(),
                 )
             });
 
             let hovering_ruler = hover_pos.is_some_and(|p| ruler_rect.contains(p));
             let hovering_timeline = hover_pos.is_some_and(|p| full_rect.contains(p));
+            let wants_zoom = (hovering_ruler && scroll_delta.y.abs() > 0.01)
+                || (hovering_timeline
+                    && ctrl
+                    && (scroll_delta.y.abs() > 0.01 || (zoom_delta - 1.0).abs() > 0.001));
 
-            if (hovering_ruler || (hovering_timeline && ctrl)) && scroll_delta.y.abs() > 0.01 {
+            if wants_zoom {
                 let old_zoom = app.zoom_px_per_sec;
-                let factor = (1.15_f32).powf(scroll_delta.y / 40.0);
+                let factor = if scroll_delta.y.abs() > 0.01 {
+                    (1.15_f32).powf(scroll_delta.y / 40.0)
+                } else {
+                    zoom_delta
+                };
                 let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
 
                 if let Some(pos) = hover_pos {

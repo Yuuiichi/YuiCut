@@ -25,11 +25,33 @@ fn apply_pcm_gain(buf: &mut [u8], gain: f32) {
     }
 }
 
+/// Computes peak left/right levels in `0.0..=1.0` from stereo signed 16-bit little-endian PCM.
+fn compute_stereo_peaks(buf: &[u8]) -> (f32, f32) {
+    let mut max_l: u32 = 0;
+    let mut max_r: u32 = 0;
+    for frame in buf.chunks_exact(4) {
+        let l = i16::from_le_bytes([frame[0], frame[1]]).unsigned_abs() as u32;
+        let r = i16::from_le_bytes([frame[2], frame[3]]).unsigned_abs() as u32;
+        if l > max_l {
+            max_l = l;
+        }
+        if r > max_r {
+            max_r = r;
+        }
+    }
+    (
+        (max_l as f32 / 32768.0).min(1.0),
+        (max_r as f32 / 32768.0).min(1.0),
+    )
+}
+
 /// Streams real-time timeline audio decoded by FFmpeg to the system audio output.
 pub struct AudioPlayer {
     stop_flag: Option<Arc<AtomicBool>>,
     ready_flag: Option<Arc<AtomicBool>>,
     volume_bits: Arc<AtomicU32>,
+    peak_l_bits: Arc<AtomicU32>,
+    peak_r_bits: Arc<AtomicU32>,
     child_handle: Option<Arc<Mutex<Option<Child>>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -46,9 +68,19 @@ impl AudioPlayer {
             stop_flag: None,
             ready_flag: None,
             volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            peak_l_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            peak_r_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             child_handle: None,
             worker: None,
         }
+    }
+
+    /// Returns the latest post-gain stereo peak levels `(left, right)` in `0.0..=1.0`.
+    pub fn levels(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.peak_l_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            f32::from_bits(self.peak_r_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+        )
     }
 
     /// Updates real-time playback monitoring gain without restarting FFmpeg.
@@ -82,10 +114,22 @@ impl AudioPlayer {
         let stop_c = Arc::clone(&stop);
         let ready_c = Arc::clone(&ready);
         let vol_c = Arc::clone(&self.volume_bits);
+        let peak_l_c = Arc::clone(&self.peak_l_bits);
+        let peak_r_c = Arc::clone(&self.peak_r_bits);
         let child_c = Arc::clone(&child_slot);
 
         let handle = thread::spawn(move || {
-            run_audio_stream(&ffmpeg, &args, stop_c, ready_c, vol_c, child_c, on_ready);
+            run_audio_stream(
+                &ffmpeg,
+                &args,
+                stop_c,
+                ready_c,
+                vol_c,
+                peak_l_c,
+                peak_r_c,
+                child_c,
+                on_ready,
+            );
         });
 
         self.stop_flag = Some(stop);
@@ -107,6 +151,10 @@ impl AudioPlayer {
                 }
             }
         }
+        self.peak_l_bits
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.peak_r_bits
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.ready_flag = None;
         // Detach worker so UI never stalls waiting for OS audio teardown;
         // Drop joins on exit.
@@ -199,12 +247,15 @@ mod winmm_sys {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_audio_stream(
     ffmpeg: &Path,
     args: &[String],
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU32>,
+    peak_l_bits: Arc<AtomicU32>,
+    peak_r_bits: Arc<AtomicU32>,
     child_slot: Arc<Mutex<Option<Child>>>,
     on_ready: impl Fn() + Send + 'static,
 ) {
@@ -325,6 +376,9 @@ fn run_audio_stream(
         }
         let gain = f32::from_bits(volume_bits.load(Ordering::Relaxed));
         apply_pcm_gain(&mut read_buf[..filled], gain);
+        let (pl, pr) = compute_stereo_peaks(&read_buf[..filled]);
+        peak_l_bits.store(pl.to_bits(), Ordering::Relaxed);
+        peak_r_bits.store(pr.to_bits(), Ordering::Relaxed);
 
         // Wait for a free / WHDR_DONE buffer slot
         let slot_idx = loop {
@@ -421,16 +475,21 @@ fn run_audio_stream(
         waveOutClose(hwo);
     }
 
+    peak_l_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    peak_r_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
     cleanup_child(&child_slot);
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn run_audio_stream(
     ffmpeg: &Path,
     args: &[String],
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU32>,
+    peak_l_bits: Arc<AtomicU32>,
+    peak_r_bits: Arc<AtomicU32>,
     child_slot: Arc<Mutex<Option<Child>>>,
     on_ready: impl Fn() + Send + 'static,
 ) {
@@ -492,6 +551,9 @@ fn run_audio_stream(
             Ok(n) => {
                 let gain = f32::from_bits(volume_bits.load(Ordering::Relaxed));
                 apply_pcm_gain(&mut buf[..n], gain);
+                let (pl, pr) = compute_stereo_peaks(&buf[..n & !3]);
+                peak_l_bits.store(pl.to_bits(), Ordering::Relaxed);
+                peak_r_bits.store(pr.to_bits(), Ordering::Relaxed);
                 if let Some(ref mut s) = sink {
                     if let Some(ref mut stdin) = s.stdin {
                         if stdin.write_all(&buf[..n]).is_err() {
@@ -516,6 +578,8 @@ fn run_audio_stream(
         let _ = s.kill();
         let _ = s.wait();
     }
+    peak_l_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    peak_r_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
     cleanup_child(&child_slot);
 }
 
@@ -525,5 +589,28 @@ fn cleanup_child(child_slot: &Arc<Mutex<Option<Child>>>) {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_stereo_peaks() {
+        // Silence
+        assert_eq!(compute_stereo_peaks(&[0u8; 8]), (0.0, 0.0));
+
+        // Frame 0: L = +16384 (0.5), R = -8192 (0.25)
+        // Frame 1: L = -32768 (1.0), R = +24576 (0.75)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&16384_i16.to_le_bytes());
+        buf.extend_from_slice(&(-8192_i16).to_le_bytes());
+        buf.extend_from_slice(&i16::MIN.to_le_bytes());
+        buf.extend_from_slice(&24576_i16.to_le_bytes());
+
+        let (pl, pr) = compute_stereo_peaks(&buf);
+        assert!((pl - 1.0).abs() < 1e-4);
+        assert!((pr - 0.75).abs() < 1e-4);
     }
 }

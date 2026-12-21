@@ -17,6 +17,7 @@ pub struct VideoStreamKey {
     pub asset_id: Uuid,
     pub max_width: u32,
     pub speed_milli: u32,
+    pub color_key: (i16, i16, i16),
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +71,7 @@ impl VideoPlaybackStream {
         src_start_us: TimeUs,
         play_dur_us: TimeUs,
         speed: f32,
+        color_adjust: yuicut_core::ColorAdjust,
         on_first_frame: impl Fn() + Send + 'static,
     ) {
         self.stop();
@@ -118,6 +120,9 @@ impl VideoPlaybackStream {
         }
         if !original_res {
             vf_parts.push(format!("scale={target_w}:{target_h}:flags=fast_bilinear"));
+        }
+        if let Some(eq_filter) = crate::filtergraph::build_color_eq_filter(&color_adjust) {
+            vf_parts.push(eq_filter);
         }
         if !vf_parts.is_empty() {
             args.push("-vf".into());

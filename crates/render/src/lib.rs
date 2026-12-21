@@ -104,6 +104,7 @@ pub struct PreviewTexture {
     handle: Option<TextureHandle>,
     texture_name: String,
     last_key: Option<FrameKey>,
+    last_color: (i16, i16, i16),
     has_frame: bool,
 }
 
@@ -113,6 +114,7 @@ impl Default for PreviewTexture {
             handle: None,
             texture_name: format!("yuicut_preview_{}", Uuid::new_v4()),
             last_key: None,
+            last_color: (0, 1000, 1000),
             has_frame: false,
         }
     }
@@ -120,7 +122,21 @@ impl Default for PreviewTexture {
 
 impl PreviewTexture {
     pub fn update(&mut self, ctx: &Context, key: FrameKey, image: Arc<ColorImage>) {
-        if self.last_key == Some(key) && self.handle.is_some() && self.has_frame {
+        self.update_with_color(ctx, key, (0, 1000, 1000), image);
+    }
+
+    pub fn update_with_color(
+        &mut self,
+        ctx: &Context,
+        key: FrameKey,
+        color_key: (i16, i16, i16),
+        image: Arc<ColorImage>,
+    ) {
+        if self.last_key == Some(key)
+            && self.last_color == color_key
+            && self.handle.is_some()
+            && self.has_frame
+        {
             return;
         }
         match &mut self.handle {
@@ -134,6 +150,7 @@ impl PreviewTexture {
             }
         }
         self.last_key = Some(key);
+        self.last_color = color_key;
         self.has_frame = true;
     }
 
@@ -149,6 +166,7 @@ impl PreviewTexture {
             }
         }
         self.last_key = None;
+        self.last_color = (0, 1000, 1000);
         self.has_frame = true;
     }
 
@@ -156,13 +174,19 @@ impl PreviewTexture {
         self.last_key
     }
 
+    pub fn current_color_key(&self) -> (i16, i16, i16) {
+        self.last_color
+    }
+
     pub fn clear(&mut self) {
         self.last_key = None;
+        self.last_color = (0, 1000, 1000);
         self.has_frame = false;
     }
 
     pub fn take_handle(&mut self) -> Option<TextureHandle> {
         self.last_key = None;
+        self.last_color = (0, 1000, 1000);
         self.has_frame = false;
         self.handle.take()
     }

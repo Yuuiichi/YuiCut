@@ -2,6 +2,28 @@ use std::path::{Path, PathBuf};
 use yuicut_core::{us_to_secs, ClipContent, MediaKind, Project, TextStyle, TimeUs, TrackKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Mp4H264,
+    Mp4Hevc,
+    AudioMp3,
+    AudioWav,
+}
+
+impl ExportFormat {
+    pub fn is_audio_only(self) -> bool {
+        matches!(self, Self::AudioMp3 | Self::AudioWav)
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4H264 | Self::Mp4Hevc => "mp4",
+            Self::AudioMp3 => "mp3",
+            Self::AudioWav => "wav",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportCodec {
     H264Nvenc,
     H264Amf,
@@ -121,6 +143,18 @@ impl ExportCodec {
         }
     }
 
+    pub fn hevc_ffmpeg_name(self) -> &'static str {
+        match self {
+            ExportCodec::H264Nvenc => "hevc_nvenc",
+            ExportCodec::H264Amf => "hevc_amf",
+            ExportCodec::H264VideoToolbox => "hevc_videotoolbox",
+            ExportCodec::H264Mf => "hevc_mf",
+            ExportCodec::H264Qsv => "hevc_qsv",
+            ExportCodec::H264Vaapi => "hevc_vaapi",
+            ExportCodec::H264Cpu => "libx265",
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             ExportCodec::H264Nvenc => "H.264 (GPU NVIDIA - NVENC)",
@@ -211,6 +245,7 @@ pub struct ExportSettings {
     pub height: u32,
     pub fps: f64,
     pub codec: ExportCodec,
+    pub format: ExportFormat,
     pub crf: u8,
     pub target_size_mb: Option<f64>,
 }
@@ -227,6 +262,7 @@ impl ExportSettings {
             } else {
                 ExportCodec::H264Cpu
             },
+            format: ExportFormat::Mp4H264,
             crf: 20,
             target_size_mb: None,
         }
@@ -278,6 +314,31 @@ pub fn build_atempo_chain(speed: f32) -> String {
     parts.join(",")
 }
 
+/// Builds an FFmpeg `eq=...` filter string when `color` is non-identity.
+pub fn build_color_eq_filter(color: &yuicut_core::ColorAdjust) -> Option<String> {
+    let c = color.clamped();
+    if c.is_identity() {
+        return None;
+    }
+    Some(format!(
+        "eq=brightness={:.3}:contrast={:.3}:saturation={:.3}",
+        c.brightness, c.contrast, c.saturation
+    ))
+}
+
+fn append_audio_fx_filters(chain: &mut String, clip: &yuicut_core::Clip, is_export: bool) {
+    if clip.audio_denoise {
+        chain.push_str(",highpass=f=80,afftdn=nf=-25");
+    }
+    if clip.audio_normalize {
+        if is_export {
+            chain.push_str(",loudnorm=I=-16:TP=-1.5:LRA=11");
+        } else {
+            chain.push_str(",dynaudnorm");
+        }
+    }
+}
+
 fn default_font_file() -> &'static str {
     if cfg!(windows) {
         "C\\:/Windows/Fonts/arial.ttf"
@@ -290,43 +351,127 @@ fn rgba_to_ffmpeg_hex(rgba: [u8; 4]) -> String {
     format!("0x{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
 }
 
-/// Builds the complete FFmpeg CLI argument list for exporting a multi-track project
-/// with video joining, cuts, Fade-in/Fade-out (video, audio, text), and Text overlays.
-pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -> Vec<String> {
-    let total_dur_secs = us_to_secs(project.total_duration_us()).max(0.1);
-    let size_plan = settings
-        .target_size_mb
-        .map(|mb| compute_target_size_plan(mb, total_dur_secs, settings.width, settings.height));
-    let (w, h) = size_plan
-        .map(|p| (p.width, p.height))
-        .unwrap_or((settings.width, settings.height));
-    let fps = if settings.fps > 0.1 { settings.fps } else { 30.0 };
+/// If `clip` is immediately followed on `track` by an overlapping `Crossfade` clip,
+/// returns the crossfade overlap duration (clamped to `clip.duration_us`) to apply as
+/// an equal-power audio fade-out (`afade=t=out:...:curve=qsin`) on the outgoing clip.
+fn crossfade_out_duration_for_clip(track: &yuicut_core::Track, clip: &yuicut_core::Clip) -> TimeUs {
+    let mut out_us: TimeUs = 0;
+    for other in &track.clips {
+        if other.id == clip.id {
+            continue;
+        }
+        if let Some(yuicut_core::ClipTransition {
+            kind: yuicut_core::TransitionKind::Crossfade,
+            duration_us,
+        }) = other.transition_in
+        {
+            if yuicut_core::find_previous_adjacent_or_overlapping_clip(track, other.id)
+                .is_some_and(|prev_idx| track.clips[prev_idx].id == clip.id)
+            {
+                let overlap = (clip.timeline_end_us() - other.timeline_start_us).max(0);
+                let eff = duration_us.min(overlap).min(clip.duration_us);
+                out_us = out_us.max(eff);
+            }
+        }
+    }
+    out_us
+}
 
-    let mut args: Vec<String> = vec![
-        "-y".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-progress".into(),
-        "pipe:1".into(),
-    ];
+#[allow(clippy::too_many_arguments)]
+fn append_audio_clip_chain(
+    idx: usize,
+    track: &yuicut_core::Track,
+    clip: &yuicut_core::Clip,
+    start_s: f64,
+    dur_s: f64,
+    src_dur_s: f64,
+    speed: f32,
+    filter_parts: &mut Vec<String>,
+    audio_labels: &mut Vec<String>,
+) {
+    let a_fi_s = us_to_secs(clip.effective_fade_in_us());
+    let a_fo_s = us_to_secs(
+        clip.fade_out_us
+            .max(crossfade_out_duration_for_clip(track, clip))
+            .min(clip.duration_us),
+    );
+    let delay_ms = (start_s * 1000.0).round() as i64;
+    let atempo = build_atempo_chain(speed);
+    let mut a_chain = format!("[{idx}:a]atrim=0:{src_dur_s:.4},asetpts=PTS-STARTPTS");
+    if !atempo.is_empty() {
+        a_chain.push(',');
+        a_chain.push_str(&atempo);
+        a_chain.push_str(&format!(",atrim=0:{dur_s:.4},asetpts=PTS-STARTPTS"));
+    }
+    append_audio_fx_filters(&mut a_chain, clip, true);
+    a_chain.push_str(&format!(",volume={:.3}", clip.volume));
+    if a_fi_s > 0.001 {
+        a_chain.push_str(&format!(",afade=t=in:st=0:d={a_fi_s:.4}:curve=qsin"));
+    }
+    if a_fo_s > 0.001 {
+        let fo_start = (dur_s - a_fo_s).max(0.0);
+        a_chain.push_str(&format!(
+            ",afade=t=out:st={fo_start:.4}:d={a_fo_s:.4}:curve=qsin"
+        ));
+    }
+    a_chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}[ac{idx}]"));
+    filter_parts.push(a_chain);
+    audio_labels.push(format!("[ac{idx}]"));
+}
 
-    let mut filter_parts: Vec<String> = Vec::new();
-    let mut input_idx: usize = 0;
+fn finalize_audio_mix(
+    total_dur_secs: f64,
+    audio_labels: &[String],
+    filter_parts: &mut Vec<String>,
+) -> &'static str {
+    if audio_labels.is_empty() {
+        filter_parts.push(format!(
+            "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{total_dur_secs:.4}[aout]"
+        ));
+    } else if audio_labels.len() == 1 {
+        let single = audio_labels[0].trim_matches(|c| c == '[' || c == ']');
+        filter_parts.push(format!(
+            "[{single}]apad=whole_dur={total_dur_secs:.4},atrim=0:{total_dur_secs:.4}[aout]"
+        ));
+    } else {
+        let joined = audio_labels.join("");
+        let n = audio_labels.len();
+        filter_parts.push(format!(
+            "{joined}amix=inputs={n}:duration=longest:dropout_transition=0:normalize=0,\
+             atrim=0:{total_dur_secs:.4}[aout]"
+        ));
+    }
+    "[aout]"
+}
 
+#[allow(clippy::too_many_arguments)]
+fn append_video_and_text_filtergraph(
+    project: &Project,
+    w: u32,
+    h: u32,
+    fps: f64,
+    total_dur_secs: f64,
+    out_pix_fmt: &str,
+    include_video_audio: bool,
+    args: &mut Vec<String>,
+    filter_parts: &mut Vec<String>,
+    input_idx: &mut usize,
+    audio_labels: &mut Vec<String>,
+) {
     // Base black canvas for the entire timeline duration
     filter_parts.push(format!(
         "color=c=black:s={w}x{h}:d={total_dur_secs:.4}:r={fps:.3},format=rgba[vbase]"
     ));
     let mut current_v = "vbase".to_string();
-    let mut audio_labels: Vec<String> = Vec::new();
 
     // 1. Visual media clips (bottom-to-top: V1, then V2, etc.)
     for track in project.tracks.iter().rev() {
         if track.hidden || track.kind != TrackKind::Video {
             continue;
         }
-        for clip in &track.clips {
+        let mut sorted_clips: Vec<&yuicut_core::Clip> = track.clips.iter().collect();
+        sorted_clips.sort_by_key(|c| c.timeline_start_us);
+        for clip in sorted_clips {
             let Some(asset_id) = clip.asset_id() else {
                 continue;
             };
@@ -340,8 +485,8 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
             let src_in_s = us_to_secs(clip.source_in_us);
             let speed = clip.effective_speed();
             let src_dur_s = dur_s * speed as f64;
-            let fi_s = us_to_secs(clip.fade_in_us.min(clip.duration_us));
-            let fo_s = us_to_secs(clip.fade_out_us.min(clip.duration_us));
+            let v_fi_s = us_to_secs(clip.effective_fade_in_us());
+            let v_fo_s = us_to_secs(clip.fade_out_us.min(clip.duration_us));
 
             if asset.kind == MediaKind::Image {
                 args.push("-loop".into());
@@ -359,10 +504,10 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
                 args.push(asset.path.to_string_lossy().into_owned());
             }
 
-            let idx = input_idx;
-            input_idx += 1;
+            let idx = *input_idx;
+            *input_idx += 1;
 
-            // Video chain for this clip (transparent overlay with speed, transform, flip & rotation)
+            // Video chain for this clip (transparent overlay with speed, crop, transform, flip & rotation)
             let tr = clip.transform;
             let scale_factor = tr.scale.clamp(0.1, 4.0) as f64;
             let src_w = if asset.width > 0 {
@@ -375,17 +520,30 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
             } else {
                 h as f64
             };
+            let (cl, cr, ct, cb) = tr.clamped_crop();
+            let vis_w = (1.0 - cl - cr) as f64;
+            let vis_h = (1.0 - ct - cb) as f64;
             let fit = (w as f64 / src_w).min(h as f64 / src_h);
-            let target_w = (((src_w * fit * scale_factor).round() as u32) / 2 * 2).max(2);
-            let target_h = (((src_h * fit * scale_factor).round() as u32) / 2 * 2).max(2);
+            let target_w = (((src_w * vis_w * fit * scale_factor).round() as u32) / 2 * 2).max(2);
+            let target_h = (((src_h * vis_h * fit * scale_factor).round() as u32) / 2 * 2).max(2);
 
             let speed_prefix = if asset.kind != MediaKind::Image && (speed - 1.0).abs() > 0.005 {
                 format!("setpts=(PTS-STARTPTS)/{speed:.4},")
             } else {
                 String::new()
             };
+            let crop_prefix = if tr.has_crop() {
+                format!(
+                    "crop='max(2,iw*{vis_w:.4})':'max(2,ih*{vis_h:.4})':iw*{cl:.4}:ih*{ct:.4},"
+                )
+            } else {
+                String::new()
+            };
+            let eq_part = build_color_eq_filter(&clip.color_adjust)
+                .map(|f| format!(",{f}"))
+                .unwrap_or_default();
             let mut v_chain = format!(
-                "[{idx}:v]{speed_prefix}scale={target_w}:{target_h}:flags=lanczos,setsar=1,fps={fps:.3},format=rgba"
+                "[{idx}:v]{speed_prefix}{crop_prefix}scale={target_w}:{target_h}:flags=lanczos,setsar=1,fps={fps:.3}{eq_part},format=rgba"
             );
 
             if tr.flip_h {
@@ -401,19 +559,22 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
                 ));
             }
 
-            if fi_s > 0.001 {
-                v_chain.push_str(&format!(",fade=t=in:st=0:d={fi_s:.4}:alpha=1"));
+            if v_fi_s > 0.001 {
+                v_chain.push_str(&format!(",fade=t=in:st=0:d={v_fi_s:.4}:alpha=1"));
             }
-            if fo_s > 0.001 {
-                let fo_start = (dur_s - fo_s).max(0.0);
-                v_chain.push_str(&format!(",fade=t=out:st={fo_start:.4}:d={fo_s:.4}:alpha=1"));
+            if v_fo_s > 0.001 {
+                let fo_start = (dur_s - v_fo_s).max(0.0);
+                v_chain.push_str(&format!(",fade=t=out:st={fo_start:.4}:d={v_fo_s:.4}:alpha=1"));
             }
-            if fi_s > 0.001 || fo_s > 0.001 {
+            if v_fi_s > 0.001 || v_fo_s > 0.001 {
                 // VEGAS Pro Smooth Cubic (3t^2 - 2t^3) on 8-bit alpha channel via LUT
                 v_chain.push_str(",lut=a='clip(val*val*(765-2*val)/65025,0,255)'");
             }
             if clip.opacity < 0.999 {
-                v_chain.push_str(&format!(",colorchannelmixer=aa={:.3}", clip.opacity.clamp(0.0, 1.0)));
+                v_chain.push_str(&format!(
+                    ",colorchannelmixer=aa={:.3}",
+                    clip.opacity.clamp(0.0, 1.0)
+                ));
             }
 
             v_chain.push_str(&format!(",setpts=PTS-STARTPTS+{start_s:.4}/TB[vc{idx}]"));
@@ -428,31 +589,69 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
             current_v = next_v;
 
             // Audio from video clip (if present, track not muted & not detached)
-            if asset.has_audio && !track.muted && !clip.audio_detached && clip.volume > 0.001 {
-                let delay_ms = (start_s * 1000.0).round() as i64;
-                let atempo = build_atempo_chain(speed);
-                let mut a_chain = format!("[{idx}:a]atrim=0:{src_dur_s:.4},asetpts=PTS-STARTPTS");
-                if !atempo.is_empty() {
-                    a_chain.push(',');
-                    a_chain.push_str(&atempo);
-                    a_chain.push_str(&format!(",atrim=0:{dur_s:.4},asetpts=PTS-STARTPTS"));
-                }
-                a_chain.push_str(&format!(",volume={:.3}", clip.volume));
-                if fi_s > 0.001 {
-                    a_chain.push_str(&format!(",afade=t=in:st=0:d={fi_s:.4}:curve=qsin"));
-                }
-                if fo_s > 0.001 {
-                    let fo_start = (dur_s - fo_s).max(0.0);
-                    a_chain.push_str(&format!(",afade=t=out:st={fo_start:.4}:d={fo_s:.4}:curve=qsin"));
-                }
-                a_chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}[ac{idx}]"));
-                filter_parts.push(a_chain);
-                audio_labels.push(format!("[ac{idx}]"));
+            if include_video_audio
+                && asset.has_audio
+                && !track.muted
+                && !clip.audio_detached
+                && clip.volume > 0.001
+            {
+                append_audio_clip_chain(
+                    idx,
+                    track,
+                    clip,
+                    start_s,
+                    dur_s,
+                    src_dur_s,
+                    speed,
+                    filter_parts,
+                    audio_labels,
+                );
             }
         }
     }
 
-    // 2. Standalone Audio tracks (A1, etc.)
+    // 2. Text / Title overlays (drawn on top of all video tracks, with Fade-in & Fade-out)
+    let mut text_idx = 0usize;
+    let font_file = default_font_file();
+    for track in project.tracks.iter().rev() {
+        if track.hidden || track.kind != TrackKind::Text {
+            continue;
+        }
+        for clip in &track.clips {
+            let ClipContent::Text(style) = &clip.content else {
+                continue;
+            };
+            if style.text.trim().is_empty() {
+                continue;
+            }
+            let next_v = format!("vtxt{text_idx}");
+            let draw = build_drawtext_filter(
+                style,
+                us_to_secs(clip.timeline_start_us),
+                us_to_secs(clip.duration_us),
+                us_to_secs(clip.effective_fade_in_us()),
+                us_to_secs(clip.fade_out_us.min(clip.duration_us)),
+                clip.opacity,
+                h,
+                font_file,
+            );
+            filter_parts.push(format!("[{current_v}]{draw}[{next_v}]"));
+            current_v = next_v;
+            text_idx += 1;
+        }
+    }
+
+    // Final video format conversion matching encoder / snapshot pixel format requirement
+    filter_parts.push(format!("[{current_v}]format={out_pix_fmt}[vout]"));
+}
+
+fn append_standalone_audio_tracks(
+    project: &Project,
+    args: &mut Vec<String>,
+    filter_parts: &mut Vec<String>,
+    input_idx: &mut usize,
+    audio_labels: &mut Vec<String>,
+) {
     for track in &project.tracks {
         if track.muted || track.kind != TrackKind::Audio {
             continue;
@@ -473,9 +672,6 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
             let src_in_s = us_to_secs(clip.source_in_us);
             let speed = clip.effective_speed();
             let src_dur_s = dur_s * speed as f64;
-            let fi_s = us_to_secs(clip.fade_in_us.min(clip.duration_us));
-            let fo_s = us_to_secs(clip.fade_out_us.min(clip.duration_us));
-            let delay_ms = (start_s * 1000.0).round() as i64;
 
             args.push("-ss".into());
             args.push(format!("{src_in_s:.4}"));
@@ -484,86 +680,168 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
             args.push("-i".into());
             args.push(asset.path.to_string_lossy().into_owned());
 
-            let idx = input_idx;
-            input_idx += 1;
+            let idx = *input_idx;
+            *input_idx += 1;
 
-            let atempo = build_atempo_chain(speed);
-            let mut a_chain = format!("[{idx}:a]atrim=0:{src_dur_s:.4},asetpts=PTS-STARTPTS");
-            if !atempo.is_empty() {
-                a_chain.push(',');
-                a_chain.push_str(&atempo);
-                a_chain.push_str(&format!(",atrim=0:{dur_s:.4},asetpts=PTS-STARTPTS"));
-            }
-            a_chain.push_str(&format!(",volume={:.3}", clip.volume));
-            if fi_s > 0.001 {
-                a_chain.push_str(&format!(",afade=t=in:st=0:d={fi_s:.4}:curve=qsin"));
-            }
-            if fo_s > 0.001 {
-                let fo_start = (dur_s - fo_s).max(0.0);
-                a_chain.push_str(&format!(",afade=t=out:st={fo_start:.4}:d={fo_s:.4}:curve=qsin"));
-            }
-            a_chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}[ac{idx}]"));
-            filter_parts.push(a_chain);
-            audio_labels.push(format!("[ac{idx}]"));
-        }
-    }
-
-    // 3. Text / Title overlays (drawn on top of all video tracks, with Fade-in & Fade-out)
-    let mut text_idx = 0usize;
-    let font_file = default_font_file();
-    for track in project.tracks.iter().rev() {
-        if track.hidden || track.kind != TrackKind::Text {
-            continue;
-        }
-        for clip in &track.clips {
-            let ClipContent::Text(style) = &clip.content else {
-                continue;
-            };
-            if style.text.trim().is_empty() {
-                continue;
-            }
-            let next_v = format!("vtxt{text_idx}");
-            let draw = build_drawtext_filter(
-                style,
-                us_to_secs(clip.timeline_start_us),
-                us_to_secs(clip.duration_us),
-                us_to_secs(clip.fade_in_us.min(clip.duration_us)),
-                us_to_secs(clip.fade_out_us.min(clip.duration_us)),
-                clip.opacity,
-                h,
-                font_file,
+            append_audio_clip_chain(
+                idx,
+                track,
+                clip,
+                start_s,
+                dur_s,
+                src_dur_s,
+                speed,
+                filter_parts,
+                audio_labels,
             );
-            filter_parts.push(format!("[{current_v}]{draw}[{next_v}]"));
-            current_v = next_v;
-            text_idx += 1;
         }
     }
+}
 
-    // Final video format conversion matching encoder pixel format requirement
-    filter_parts.push(format!(
-        "[{current_v}]format={}[vout]",
-        settings.codec.pixel_format()
-    ));
+/// Builds the complete FFmpeg CLI argument list for exporting a multi-track project
+/// with video joining, cuts, Fade-in/Fade-out (video, audio, text), and Text overlays.
+/// When `settings.format.is_audio_only()`, omits all video filtergraph chains.
+pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -> Vec<String> {
+    let total_dur_secs = us_to_secs(project.total_duration_us()).max(0.1);
 
-    // Final audio mix (or silent track if no audio clips exist)
-    let audio_map = if audio_labels.is_empty() {
-        filter_parts.push(format!(
-            "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{total_dur_secs:.4}[aout]"
-        ));
-        "[aout]"
-    } else if audio_labels.len() == 1 {
-        let single = audio_labels[0].trim_matches(|c| c == '[' || c == ']');
-        filter_parts.push(format!("[{single}]apad=whole_dur={total_dur_secs:.4},atrim=0:{total_dur_secs:.4}[aout]"));
-        "[aout]"
-    } else {
-        let joined = audio_labels.join("");
-        let n = audio_labels.len();
-        filter_parts.push(format!(
-            "{joined}amix=inputs={n}:duration=longest:dropout_transition=0:normalize=0,\
-             atrim=0:{total_dur_secs:.4}[aout]"
-        ));
-        "[aout]"
-    };
+    if settings.format.is_audio_only() {
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-nostats".into(),
+        ];
+        let mut filter_parts: Vec<String> = Vec::new();
+        let mut audio_labels: Vec<String> = Vec::new();
+        let mut input_idx: usize = 0;
+
+        for track in project.tracks.iter().rev() {
+            if track.muted || track.kind != TrackKind::Video {
+                continue;
+            }
+            let mut sorted_clips: Vec<&yuicut_core::Clip> = track.clips.iter().collect();
+            sorted_clips.sort_by_key(|c| c.timeline_start_us);
+            for clip in sorted_clips {
+                let Some(asset_id) = clip.asset_id() else {
+                    continue;
+                };
+                let Some(asset) = project.find_asset(asset_id) else {
+                    continue;
+                };
+                if !asset.has_audio || clip.audio_detached || clip.volume <= 0.001 {
+                    continue;
+                }
+
+                let start_s = us_to_secs(clip.timeline_start_us);
+                let dur_s = us_to_secs(clip.duration_us);
+                let src_in_s = us_to_secs(clip.source_in_us);
+                let speed = clip.effective_speed();
+                let src_dur_s = dur_s * speed as f64;
+
+                args.push("-ss".into());
+                args.push(format!("{src_in_s:.4}"));
+                args.push("-t".into());
+                args.push(format!("{src_dur_s:.4}"));
+                args.push("-i".into());
+                args.push(asset.path.to_string_lossy().into_owned());
+
+                let idx = input_idx;
+                input_idx += 1;
+
+                append_audio_clip_chain(
+                    idx,
+                    track,
+                    clip,
+                    start_s,
+                    dur_s,
+                    src_dur_s,
+                    speed,
+                    &mut filter_parts,
+                    &mut audio_labels,
+                );
+            }
+        }
+
+        append_standalone_audio_tracks(
+            project,
+            &mut args,
+            &mut filter_parts,
+            &mut input_idx,
+            &mut audio_labels,
+        );
+
+        let audio_map = finalize_audio_mix(total_dur_secs, &audio_labels, &mut filter_parts);
+        args.push("-filter_complex".into());
+        args.push(filter_parts.join(";"));
+        args.push("-map".into());
+        args.push(audio_map.into());
+        args.push("-vn".into());
+
+        match settings.format {
+            ExportFormat::AudioMp3 => {
+                args.push("-c:a".into());
+                args.push("libmp3lame".into());
+                args.push("-b:a".into());
+                args.push("192k".into());
+            }
+            ExportFormat::AudioWav => {
+                args.push("-c:a".into());
+                args.push("pcm_s16le".into());
+            }
+            ExportFormat::Mp4H264 | ExportFormat::Mp4Hevc => unreachable!(),
+        }
+
+        args.push(settings.output_path.to_string_lossy().into_owned());
+        return args;
+    }
+
+    let size_plan = settings
+        .target_size_mb
+        .map(|mb| compute_target_size_plan(mb, total_dur_secs, settings.width, settings.height));
+    let (w, h) = size_plan
+        .map(|p| (p.width, p.height))
+        .unwrap_or((settings.width, settings.height));
+    let fps = if settings.fps > 0.1 { settings.fps } else { 30.0 };
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+    ];
+
+    let mut filter_parts: Vec<String> = Vec::new();
+    let mut input_idx: usize = 0;
+    let mut audio_labels: Vec<String> = Vec::new();
+
+    append_video_and_text_filtergraph(
+        project,
+        w,
+        h,
+        fps,
+        total_dur_secs,
+        settings.codec.pixel_format(),
+        true,
+        &mut args,
+        &mut filter_parts,
+        &mut input_idx,
+        &mut audio_labels,
+    );
+
+    append_standalone_audio_tracks(
+        project,
+        &mut args,
+        &mut filter_parts,
+        &mut input_idx,
+        &mut audio_labels,
+    );
+
+    let audio_map = finalize_audio_mix(total_dur_secs, &audio_labels, &mut filter_parts);
 
     args.push("-filter_complex".into());
     args.push(filter_parts.join(";"));
@@ -573,7 +851,13 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
     args.push(audio_map.into());
 
     // Video encoder settings
-    push_video_codec_args(&mut args, settings.codec, settings.crf, size_plan.as_ref());
+    push_video_codec_args(
+        &mut args,
+        settings.codec,
+        settings.format,
+        settings.crf,
+        size_plan.as_ref(),
+    );
 
     // Audio encoder settings
     let audio_kbps = size_plan.map(|p| p.audio_kbps).unwrap_or(192);
@@ -585,6 +869,63 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
     args.push("+faststart".into());
     args.push(settings.output_path.to_string_lossy().into_owned());
 
+    args
+}
+
+/// Builds FFmpeg CLI arguments to render a single composited frame (PNG/JPEG) at `time_us`.
+pub fn build_snapshot_command_args(
+    project: &Project,
+    time_us: TimeUs,
+    output_path: &Path,
+) -> Vec<String> {
+    let t = time_us.max(0);
+    let sliced = project.sliced_for_range(t, t + 100_000);
+    let w = sliced.width.max(2);
+    let h = sliced.height.max(2);
+    let fps = if sliced.fps > 0.1 { sliced.fps } else { 30.0 };
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    let mut filter_parts: Vec<String> = Vec::new();
+    let mut input_idx: usize = 0;
+    let mut audio_labels: Vec<String> = Vec::new();
+
+    append_video_and_text_filtergraph(
+        &sliced,
+        w,
+        h,
+        fps,
+        0.1,
+        "rgb24",
+        false,
+        &mut args,
+        &mut filter_parts,
+        &mut input_idx,
+        &mut audio_labels,
+    );
+
+    args.push("-filter_complex".into());
+    args.push(filter_parts.join(";"));
+    args.push("-map".into());
+    args.push("[vout]".into());
+    args.push("-an".into());
+    args.push("-frames:v".into());
+    args.push("1".into());
+
+    let is_jpeg = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    if is_jpeg {
+        args.push("-q:v".into());
+        args.push("2".into());
+    }
+
+    args.push(output_path.to_string_lossy().into_owned());
     args
 }
 
@@ -617,7 +958,13 @@ pub fn build_compress_file_command_args(
 
     args.push("-pix_fmt".into());
     args.push(settings.codec.pixel_format().into());
-    push_video_codec_args(&mut args, settings.codec, settings.crf, Some(&plan));
+    push_video_codec_args(
+        &mut args,
+        settings.codec,
+        settings.format,
+        settings.crf,
+        Some(&plan),
+    );
 
     args.push("-c:a".into());
     args.push("aac".into());
@@ -633,12 +980,18 @@ pub fn build_compress_file_command_args(
 fn push_video_codec_args(
     args: &mut Vec<String>,
     codec: ExportCodec,
+    format: ExportFormat,
     crf: u8,
     size_plan: Option<&TargetSizePlan>,
 ) {
     let cpu_threads = detected_cpu_threads();
+    let ffmpeg_name = if format == ExportFormat::Mp4Hevc {
+        codec.hevc_ffmpeg_name()
+    } else {
+        codec.ffmpeg_name()
+    };
     args.push("-c:v".into());
-    args.push(codec.ffmpeg_name().into());
+    args.push(ffmpeg_name.into());
     if let Some(plan) = size_plan {
         match codec {
             ExportCodec::H264Cpu => {
@@ -744,6 +1097,10 @@ fn push_video_codec_args(
             }
         }
     }
+    if format == ExportFormat::Mp4Hevc {
+        args.push("-tag:v".into());
+        args.push("hvc1".into());
+    }
 }
 
 /// Builds FFmpeg arguments to decode and mix real-time timeline audio starting at `start_us`
@@ -827,12 +1184,13 @@ pub fn build_audio_preview_command_args(project: &Project, start_us: TimeUs) -> 
                 chain.push_str(&atempo);
                 chain.push_str(&format!(",atrim=0:{play_dur_s:.4},asetpts=PTS-STARTPTS"));
             }
+            append_audio_fx_filters(&mut chain, clip, false);
             chain.push_str(&format!(
                 ",aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,volume={:.3}",
                 clip.volume
             ));
 
-            let fi_clamped = clip.fade_in_us.min(clip.duration_us);
+            let fi_clamped = clip.effective_fade_in_us();
             if fi_clamped > clip_offset_us {
                 let fi_s = us_to_secs(fi_clamped);
                 if fi_s > 0.005 {
@@ -847,7 +1205,10 @@ pub fn build_audio_preview_command_args(project: &Project, start_us: TimeUs) -> 
                 }
             }
 
-            let fo_clamped = clip.fade_out_us.min(clip.duration_us);
+            let fo_clamped = clip
+                .fade_out_us
+                .max(crossfade_out_duration_for_clip(track, clip))
+                .min(clip.duration_us);
             if fo_clamped > 0 {
                 let fo_start_local = clip.duration_us.saturating_sub(fo_clamped);
                 if clip_offset_us <= fo_start_local {
@@ -1415,5 +1776,275 @@ mod tests {
         assert_eq!(cpu_preset_for_threads(16, false), "fast");
         assert_eq!(cpu_preset_for_threads(4, true), "veryfast");
         assert_eq!(cpu_preset_for_threads(16, true), "medium");
+    }
+
+    #[test]
+    fn test_filtergraph_color_adjust_and_audio_fx() {
+        let mut project = Project::new_default("FxTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "video.mp4".into(),
+            path: PathBuf::from("video.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(5.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a2 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "voice.wav".into(),
+            path: PathBuf::from("voice.wav"),
+            kind: MediaKind::Audio,
+            duration_us: secs_to_us(5.0),
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_video: false,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        let au1 = project.first_track_index(TrackKind::Audio).unwrap();
+        let c2 = append_media_clip(&mut project, au1, a2_id).unwrap();
+
+        // Identity defaults emit none of the FX filters
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let default_export = build_export_command_args(&project, &settings).join(" ");
+        assert!(!default_export.contains("eq="));
+        assert!(!default_export.contains("afftdn"));
+        assert!(!default_export.contains("loudnorm"));
+        assert!(!default_export.contains("dynaudnorm"));
+
+        let default_preview = build_audio_preview_command_args(&project, 0)
+            .expect("preview args")
+            .join(" ");
+        assert!(!default_preview.contains("afftdn"));
+        assert!(!default_preview.contains("dynaudnorm"));
+
+        // Enable color adjust & audio FX
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.color_adjust = yuicut_core::ColorAdjust {
+                brightness: 0.12,
+                contrast: 1.3,
+                saturation: 1.4,
+            };
+            clip.audio_denoise = true;
+            clip.audio_normalize = true;
+        }
+        {
+            let clip = project.find_clip_mut(c2).unwrap().1;
+            clip.audio_denoise = true;
+            clip.audio_normalize = true;
+        }
+
+        let fx_export = build_export_command_args(&project, &settings).join(" ");
+        assert!(fx_export.contains("eq=brightness=0.120:contrast=1.300:saturation=1.400"));
+        assert!(fx_export.contains("highpass=f=80,afftdn=nf=-25"));
+        assert!(fx_export.contains("loudnorm=I=-16:TP=-1.5:LRA=11"));
+        assert!(!fx_export.contains("dynaudnorm"));
+
+        let fx_preview = build_audio_preview_command_args(&project, 0)
+            .expect("preview args with fx")
+            .join(" ");
+        assert!(fx_preview.contains("highpass=f=80,afftdn=nf=-25"));
+        assert!(fx_preview.contains("dynaudnorm"));
+        assert!(!fx_preview.contains("loudnorm"));
+    }
+
+    #[test]
+    fn test_filtergraph_crossfade_video_and_audio() {
+        let mut project = Project::new_default("CrossfadeTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip_a.mp4".into(),
+            path: PathBuf::from("clip_a.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a2 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip_b.mp4".into(),
+            path: PathBuf::from("clip_b.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let _a_id = append_media_clip(&mut project, v1, a1_id).unwrap();
+        let b_id = append_media_clip(&mut project, v1, a2_id).unwrap();
+
+        yuicut_core::set_clip_transition(
+            &mut project,
+            b_id,
+            Some(yuicut_core::ClipTransition {
+                kind: yuicut_core::TransitionKind::Crossfade,
+                duration_us: 1_000_000,
+            }),
+        )
+        .unwrap();
+
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let export_args = build_export_command_args(&project, &settings);
+        let fc_idx = export_args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("-filter_complex arg");
+        let fc_parts: Vec<&str> = export_args[fc_idx + 1].split(';').collect();
+
+        let v0 = fc_parts
+            .iter()
+            .find(|p| p.starts_with("[0:v]"))
+            .expect("[0:v] chain");
+        let v1_chain = fc_parts
+            .iter()
+            .find(|p| p.starts_with("[1:v]"))
+            .expect("[1:v] chain");
+        let a0 = fc_parts
+            .iter()
+            .find(|p| p.starts_with("[0:a]"))
+            .expect("[0:a] chain");
+        let a1_chain = fc_parts
+            .iter()
+            .find(|p| p.starts_with("[1:a]"))
+            .expect("[1:a] chain");
+
+        assert!(v1_chain.contains("fade=t=in:st=0:d=1.0000:alpha=1"));
+        assert!(v1_chain.contains("lut=a="));
+        assert!(!v0.contains("fade=t=out"));
+        assert!(a0.contains("afade=t=out:st=3.0000:d=1.0000:curve=qsin"));
+        assert!(a1_chain.contains("afade=t=in:st=0:d=1.0000:curve=qsin"));
+
+        let preview_args =
+            build_audio_preview_command_args(&project, 0).expect("audio preview args");
+        let p_fc_idx = preview_args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("preview -filter_complex arg");
+        let p_fc = &preview_args[p_fc_idx + 1];
+        assert!(p_fc.contains("afade=t=out:st=3.0000:d=1.0000:curve=qsin"));
+        assert!(p_fc.contains("afade=t=in:st=0:d=1.0000:curve=qsin"));
+    }
+
+    #[test]
+    fn test_filtergraph_crop_hevc_audio_formats_and_snapshot() {
+        let mut project = Project::new_default("Wave1MediaTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(5.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let tr = &mut project.find_clip_mut(c1).unwrap().1.transform;
+            tr.crop_left = 0.1;
+            tr.crop_right = 0.1;
+            tr.crop_top = 0.05;
+            tr.crop_bottom = 0.05;
+        }
+
+        // Crop filter appears right before scale=
+        let h264_settings =
+            ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let h264_joined = build_export_command_args(&project, &h264_settings).join(" ");
+        let crop_pos = h264_joined
+            .find("crop='max(2,iw*")
+            .expect("expected crop filter");
+        let scale_pos = h264_joined[crop_pos..]
+            .find("scale=")
+            .expect("expected scale filter after crop");
+        assert!(scale_pos > 0);
+
+        // HEVC CPU & NVENC
+        let mut hevc_cpu = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        hevc_cpu.format = ExportFormat::Mp4Hevc;
+        let hevc_cpu_joined = build_export_command_args(&project, &hevc_cpu).join(" ");
+        assert!(hevc_cpu_joined.contains("libx265"));
+        assert!(hevc_cpu_joined.contains("-tag:v hvc1"));
+
+        let mut hevc_nvenc =
+            ExportSettings::from_project(&project, PathBuf::from("out.mp4"), true);
+        hevc_nvenc.format = ExportFormat::Mp4Hevc;
+        let hevc_nvenc_joined = build_export_command_args(&project, &hevc_nvenc).join(" ");
+        assert!(hevc_nvenc_joined.contains("hevc_nvenc"));
+        assert!(hevc_nvenc_joined.contains("-tag:v hvc1"));
+
+        // Audio MP3
+        let mut mp3_settings =
+            ExportSettings::from_project(&project, PathBuf::from("out.mp3"), false);
+        mp3_settings.format = ExportFormat::AudioMp3;
+        let mp3_joined = build_export_command_args(&project, &mp3_settings).join(" ");
+        assert!(!mp3_joined.contains("[vout]"));
+        assert!(!mp3_joined.contains("vbase"));
+        assert!(mp3_joined.contains("-vn"));
+        assert!(mp3_joined.contains("libmp3lame"));
+        assert!(mp3_joined.contains("192k"));
+        assert!(mp3_joined.contains("-map [aout]"));
+
+        // Audio WAV
+        let mut wav_settings =
+            ExportSettings::from_project(&project, PathBuf::from("out.wav"), false);
+        wav_settings.format = ExportFormat::AudioWav;
+        let wav_joined = build_export_command_args(&project, &wav_settings).join(" ");
+        assert!(!wav_joined.contains("[vout]"));
+        assert!(!wav_joined.contains("vbase"));
+        assert!(wav_joined.contains("-vn"));
+        assert!(wav_joined.contains("pcm_s16le"));
+        assert!(wav_joined.contains("-map [aout]"));
+
+        // Snapshot (PNG & JPEG)
+        let snap_png =
+            build_snapshot_command_args(&project, secs_to_us(1.0), Path::new("snap.png")).join(" ");
+        assert!(snap_png.contains("-frames:v 1"));
+        assert!(snap_png.contains("-an"));
+        assert!(snap_png.contains("-map [vout]"));
+        assert!(snap_png.contains("-filter_complex"));
+        assert!(!snap_png.contains("-q:v 2"));
+
+        let snap_jpg =
+            build_snapshot_command_args(&project, secs_to_us(1.0), Path::new("snap.jpg")).join(" ");
+        assert!(snap_jpg.contains("-frames:v 1"));
+        assert!(snap_jpg.contains("-an"));
+        assert!(snap_jpg.contains("-map [vout]"));
+        assert!(snap_jpg.contains("-filter_complex"));
+        assert!(snap_jpg.contains("-q:v 2"));
     }
 }

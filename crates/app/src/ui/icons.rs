@@ -53,6 +53,11 @@ pub enum Icon {
     ZoomIn,
     ArrowUp,
     ArrowDown,
+    Flag,
+    Maximize,
+    Sun,
+    Blend,
+    Camera,
 }
 
 /// Paint an `Icon` cleanly inside `rect` using a normalized 24x24 coordinate grid.
@@ -352,6 +357,43 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::ArrowDown => {
             line(12.0, 5.5, 12.0, 18.5);
             poly(&[(6.5, 13.0), (12.0, 18.5), (17.5, 13.0)], false);
+        }
+        Icon::Flag => {
+            line(6.0, 20.0, 6.0, 4.0);
+            poly(&[(6.0, 4.5), (19.0, 4.5), (15.5, 9.0), (19.0, 13.5), (6.0, 13.5)], false);
+        }
+        Icon::Maximize => {
+            poly(&[(4.0, 9.0), (4.0, 4.0), (9.0, 4.0)], false);
+            poly(&[(15.0, 4.0), (20.0, 4.0), (20.0, 9.0)], false);
+            poly(&[(20.0, 15.0), (20.0, 20.0), (15.0, 20.0)], false);
+            poly(&[(9.0, 20.0), (4.0, 20.0), (4.0, 15.0)], false);
+        }
+        Icon::Sun => {
+            painter.circle_stroke(p(12.0, 12.0), 4.0 * s, stroke);
+            for k in 0..8 {
+                let rad = (k as f32) * std::f32::consts::FRAC_PI_4;
+                line(
+                    12.0 + 6.5 * rad.cos(),
+                    12.0 + 6.5 * rad.sin(),
+                    12.0 + 9.0 * rad.cos(),
+                    12.0 + 9.0 * rad.sin(),
+                );
+            }
+        }
+        Icon::Blend => {
+            painter.circle_stroke(p(9.5, 12.0), 5.5 * s, stroke);
+            painter.circle_stroke(p(14.5, 12.0), 5.5 * s, stroke);
+        }
+        Icon::Camera => {
+            let body = Rect::from_min_max(p(3.0, 7.5), p(21.0, 19.0));
+            painter.rect_stroke(
+                body,
+                CornerRadius::same((2.5 * s).round() as u8),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            poly(&[(7.5, 7.5), (9.2, 4.5), (14.8, 4.5), (16.5, 7.5)], false);
+            painter.circle_stroke(p(12.0, 13.2), 3.3 * s, stroke);
         }
     }
 

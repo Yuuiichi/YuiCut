@@ -15,8 +15,8 @@ use uuid::Uuid;
 use yuicut_core::*;
 use yuicut_media::{
     detected_cpu_threads, extract_audio_waveform, filmstrip_timestamps, AudioPlayer,
-    DetectedGpuCodec, ExportCancelHandle, ExportCodec, ExportProgress, FfmpegCliBackend,
-    MediaBackend, RgbaFrame, VideoPlaybackStream, EXPORT_CANCELLED_ERR,
+    DetectedGpuCodec, ExportCancelHandle, ExportCodec, ExportFormat, ExportProgress,
+    FfmpegCliBackend, MediaBackend, RgbaFrame, VideoPlaybackStream, EXPORT_CANCELLED_ERR,
 };
 use yuicut_render::{rgba_frame_to_color_image, FrameCache, FrameKey, PreviewTexture};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,17 @@ pub enum ImportEvent {
     Failed,
 }
 
+pub struct ProxyJob {
+    pub asset_id: Uuid,
+    pub src_path: PathBuf,
+    pub dst_path: PathBuf,
+}
+
+pub enum ProxyEvent {
+    Ready { asset_id: Uuid, proxy_path: PathBuf },
+    Failed { asset_id: Uuid, error: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaMarqueeState {
     /// Anchor point in ScrollArea content coordinates (relative to scrolled content top-left).
@@ -109,6 +120,19 @@ pub enum ExportState {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportScope {
+    FullTimeline,
+    InOutRange,
+    SelectedClip { clip_id: Uuid, isolated: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpModalTab {
+    Shortcuts,
+    About,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportModalState {
     pub open: bool,
@@ -119,10 +143,11 @@ pub struct ExportModalState {
     pub height: u32,
     pub fps: f64,
     pub codec: ExportCodec,
+    pub format: ExportFormat,
     pub user_selected_cpu: bool,
     pub crf: u8,
     pub discord_compress_20mb: bool,
-    pub export_range_only: bool,
+    pub scope: ExportScope,
     pub state: ExportState,
 }
 
@@ -144,11 +169,20 @@ impl ExportModalState {
         if clean.is_empty() {
             return None;
         }
-        let file_name = if clean.to_lowercase().ends_with(".mp4") {
-            clean.to_string()
-        } else {
-            format!("{clean}.mp4")
-        };
+        let mut stem = clean;
+        for ext in [".mp4", ".mp3", ".wav"] {
+            if let Some(pos) = clean.len().checked_sub(ext.len()) {
+                if clean.is_char_boundary(pos) && clean[pos..].eq_ignore_ascii_case(ext) {
+                    stem = &clean[..pos];
+                    break;
+                }
+            }
+        }
+        let stem = stem.trim().trim_end_matches('.');
+        if stem.is_empty() {
+            return None;
+        }
+        let file_name = format!("{stem}.{}", self.format.extension());
         Some(PathBuf::from(dir).join(file_name))
     }
 }
@@ -209,6 +243,14 @@ pub enum TimelineDrag {
         press_y: f32,
         started: bool,
         insert_slot: usize,
+    },
+    MarqueeSelect {
+        anchor: egui::Pos2,
+        current: egui::Pos2,
+        additive: bool,
+        initial_selection: Vec<Uuid>,
+        was_playing: bool,
+        dragged: bool,
     },
 }
 
@@ -341,10 +383,11 @@ pub struct InspectorEditSession {
     pub field_key: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingConfirmAction {
     NewProject,
     OpenProject,
+    OpenRecent(PathBuf),
     ExitApp,
 }
 
@@ -374,6 +417,7 @@ pub struct YuiCutApp {
     pub selected_clip_ids: Vec<Uuid>,
     pub clipboard_clips: Vec<(usize, Clip)>,
     pub context_clip_id: Option<Uuid>,
+    pub context_marker_id: Option<Uuid>,
     pub left_tab: LeftTab,
 
     // Playback & timeline viewport
@@ -381,10 +425,15 @@ pub struct YuiCutApp {
     pub is_playing: bool,
     pub playback_anchor: Option<(Instant, TimeUs)>,
     pub zoom_px_per_sec: f32,
+    pub timeline_viewport_width: f32,
     pub scroll_x_px: f32,
     pub scroll_y_px: f32,
+    pub vu_level_l: f32,
+    pub vu_level_r: f32,
+    pub vu_last_tick: Instant,
     pub snap_enabled: bool,
     pub auto_close_gaps: bool,
+    pub auto_crossfade: bool,
     pub snap_guide_us: Option<TimeUs>,
     pub preview_max_width: u32,
     pub preview_volume: f32,
@@ -413,6 +462,11 @@ pub struct YuiCutApp {
     asset_job_tx: Sender<MediaAsset>,
     asset_meta_rx: Receiver<AssetAnalysisEvent>,
     analyzed_asset_ids: HashSet<Uuid>,
+    pub proxies_dir: PathBuf,
+    pub proxy_paths: HashMap<Uuid, PathBuf>,
+    pub proxy_generating: HashSet<Uuid>,
+    pub proxy_job_tx: Sender<ProxyJob>,
+    pub proxy_res_rx: Receiver<ProxyEvent>,
     pub frame_cache: FrameCache,
     pub preview_textures: HashMap<Uuid, PreviewTexture>,
     pub thumb_textures: HashMap<Uuid, TextureHandle>,
@@ -439,6 +493,10 @@ pub struct YuiCutApp {
     pub prefs: persistence::AppPreferences,
     pub prefs_path: Option<PathBuf>,
     pub preferences_modal_open: bool,
+
+    // Help & About modal
+    pub help_modal_open: bool,
+    pub help_modal_tab: HelpModalTab,
 
     // Export modal
     pub export_modal: ExportModalState,
@@ -624,6 +682,37 @@ impl YuiCutApp {
             });
         }
 
+        let proxies_dir = persistence::default_proxies_dir();
+        let (proxy_job_tx, proxy_job_rx) = crossbeam_channel::unbounded::<ProxyJob>();
+        let (proxy_res_tx, proxy_res_rx) = crossbeam_channel::unbounded::<ProxyEvent>();
+        let proxy_ffmpeg = backend.ffmpeg_path.clone();
+        let proxy_ctx = egui_ctx.clone();
+        let _ = thread::Builder::new()
+            .name("yuicut-proxy-worker".into())
+            .spawn(move || {
+                while let Ok(job) = proxy_job_rx.recv() {
+                    match yuicut_media::generate_video_proxy(
+                        &proxy_ffmpeg,
+                        &job.src_path,
+                        &job.dst_path,
+                    ) {
+                        Ok(()) => {
+                            let _ = proxy_res_tx.send(ProxyEvent::Ready {
+                                asset_id: job.asset_id,
+                                proxy_path: job.dst_path,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = proxy_res_tx.send(ProxyEvent::Failed {
+                                asset_id: job.asset_id,
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    proxy_ctx.request_repaint();
+                }
+            });
+
         let untitled = crate::i18n::strings(prefs.language).untitled_project;
         let project = Project::new_default(untitled);
         let default_codec = available_gpu_codecs
@@ -650,15 +739,21 @@ impl YuiCutApp {
             selected_clip_ids: Vec::new(),
             clipboard_clips: Vec::new(),
             context_clip_id: None,
+            context_marker_id: None,
             left_tab: LeftTab::Media,
             playhead_us: 0,
             is_playing: false,
             playback_anchor: None,
             zoom_px_per_sec: 80.0,
+            timeline_viewport_width: 800.0,
             scroll_x_px: 0.0,
             scroll_y_px: 0.0,
+            vu_level_l: 0.0,
+            vu_level_r: 0.0,
+            vu_last_tick: Instant::now(),
             snap_enabled: true,
             auto_close_gaps: true,
+            auto_crossfade: true,
             snap_guide_us: None,
             preview_max_width: initial_preview_max_width,
             preview_volume: 1.0,
@@ -685,6 +780,11 @@ impl YuiCutApp {
             asset_job_tx,
             asset_meta_rx,
             analyzed_asset_ids: HashSet::new(),
+            proxies_dir,
+            proxy_paths: HashMap::new(),
+            proxy_generating: HashSet::new(),
+            proxy_job_tx,
+            proxy_res_rx,
             frame_cache: FrameCache::new(128),
             preview_textures: HashMap::new(),
             thumb_textures: HashMap::new(),
@@ -705,6 +805,8 @@ impl YuiCutApp {
             prefs,
             prefs_path,
             preferences_modal_open: false,
+            help_modal_open: false,
+            help_modal_tab: HelpModalTab::Shortcuts,
             export_modal: ExportModalState {
                 open: false,
                 video_title: untitled.into(),
@@ -714,10 +816,11 @@ impl YuiCutApp {
                 height: 1080,
                 fps: 30.0,
                 codec: default_codec,
+                format: ExportFormat::Mp4H264,
                 user_selected_cpu: false,
-                crf: 20,
+                crf: 22,
                 discord_compress_20mb: false,
-                export_range_only: false,
+                scope: ExportScope::FullTimeline,
                 state: ExportState::Idle,
             },
             export_rx: None,
@@ -784,7 +887,14 @@ impl YuiCutApp {
             match ev {
                 ImportEvent::AssetProbed(asset) => {
                     self.pending_imports = self.pending_imports.saturating_sub(1);
+                    let asset_id = asset.id;
+                    let should_auto_proxy = self.prefs.auto_proxy_over_1080p
+                        && asset.kind == MediaKind::Video
+                        && (asset.width > 1920 || asset.height > 1080);
                     self.project.assets.push(asset);
+                    if should_auto_proxy {
+                        self.queue_proxy_for_asset(asset_id);
+                    }
                     imported_any = true;
                 }
                 ImportEvent::ThumbnailReady { asset_id, frame } => {
@@ -807,6 +917,32 @@ impl YuiCutApp {
         if imported_any {
             self.mark_dirty();
             self.sync_project_specs_from_timeline();
+        }
+
+        // 1a2. Poll background 720p proxy generation results
+        let mut ready_proxies = Vec::new();
+        while let Ok(ev) = self.proxy_res_rx.try_recv() {
+            match ev {
+                ProxyEvent::Ready {
+                    asset_id,
+                    proxy_path,
+                } => {
+                    self.proxy_generating.remove(&asset_id);
+                    if self.project.find_asset(asset_id).is_some() && proxy_path.is_file() {
+                        self.proxy_paths.insert(asset_id, proxy_path);
+                        if self.prefs.use_proxies {
+                            ready_proxies.push(asset_id);
+                        }
+                    }
+                }
+                ProxyEvent::Failed { asset_id, error } => {
+                    self.proxy_generating.remove(&asset_id);
+                    tracing::warn!("proxy generation failed for {}: {}", asset_id, error);
+                }
+            }
+        }
+        for asset_id in ready_proxies {
+            self.invalidate_asset_preview_cache(asset_id);
         }
 
         // 1b. Poll background waveform & filmstrip frames
@@ -1170,17 +1306,50 @@ mod tests {
         assert_eq!(from_empty.language, crate::i18n::Language::En);
         assert_eq!(from_empty.default_preview_max_width, 0);
         assert_eq!(from_empty.autosave_interval_secs, AUTOSAVE_INTERVAL_SECS);
+        assert!(from_empty.recent_projects.is_empty());
+        assert!(from_empty.use_proxies);
+        assert!(!from_empty.auto_proxy_over_1080p);
 
         // Save and load roundtrip
         let custom = persistence::AppPreferences {
             language: crate::i18n::Language::Es,
             default_preview_max_width: 640,
             autosave_interval_secs: 120,
+            recent_projects: vec![PathBuf::from("proj_a.yuicut.json")],
+            use_proxies: false,
+            auto_proxy_over_1080p: true,
         };
         assert!(custom.save_to(&prefs_file));
         let loaded = persistence::AppPreferences::load_from(&prefs_file);
         assert_eq!(loaded, custom);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_recent_projects_dedup_and_limit_10() {
+        let mut prefs = persistence::AppPreferences::default();
+        for i in 0..12 {
+            prefs.record_recent_project(std::path::Path::new(&format!("p{i}.yuicut.json")));
+        }
+        assert_eq!(prefs.recent_projects.len(), persistence::MAX_RECENT_PROJECTS);
+        assert_eq!(prefs.recent_projects[0], PathBuf::from("p11.yuicut.json"));
+        assert_eq!(prefs.recent_projects[9], PathBuf::from("p2.yuicut.json"));
+
+        // Re-recording an existing entry moves it to index 0 without duplicating
+        prefs.record_recent_project(std::path::Path::new("p5.yuicut.json"));
+        assert_eq!(prefs.recent_projects.len(), persistence::MAX_RECENT_PROJECTS);
+        assert_eq!(prefs.recent_projects[0], PathBuf::from("p5.yuicut.json"));
+        assert_eq!(
+            prefs
+                .recent_projects
+                .iter()
+                .filter(|p| *p == std::path::Path::new("p5.yuicut.json"))
+                .count(),
+            1
+        );
+
+        prefs.clear_recent_projects();
+        assert!(prefs.recent_projects.is_empty());
     }
 }

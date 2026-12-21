@@ -1,4 +1,5 @@
 pub mod export_modal;
+pub mod help_modal;
 pub mod icons;
 pub mod left_panel;
 pub mod preferences_modal;

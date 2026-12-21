@@ -14,6 +14,7 @@ impl YuiCutApp {
         self.missing_asset_ids.contains(&asset_id)
     }
 
+    #[cfg(test)]
     pub fn missing_timeline_assets(&self) -> Vec<MediaAsset> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -80,6 +81,12 @@ impl YuiCutApp {
 
         for id in &relinked_ids {
             self.missing_asset_ids.remove(id);
+            self.proxy_paths.remove(id);
+            self.proxy_generating.remove(id);
+            let stale_proxy = self.proxies_dir.join(format!("{id}.mp4"));
+            if stale_proxy.exists() {
+                let _ = std::fs::remove_file(stale_proxy);
+            }
             if let Some(tex) = self.thumb_textures.remove(id) {
                 self.retire_texture(tex);
             }
@@ -90,6 +97,8 @@ impl YuiCutApp {
             }
             self.audio_waveforms.remove(id);
             self.analyzed_asset_ids.remove(id);
+            self.proxy_paths.remove(id);
+            self.proxy_generating.remove(id);
             self.frame_cache.remove_asset(*id);
             if let Some(asset) = self.project.find_asset(*id).cloned() {
                 self.queue_thumbnail(asset);
@@ -172,9 +181,46 @@ impl YuiCutApp {
 
     pub fn sync_project_specs_from_timeline(&mut self) {
         if let Some((w, h, fps)) = self.project.primary_video_specs() {
-            self.project.width = w;
-            self.project.height = h;
+            if !self.project.custom_canvas {
+                self.project.width = w;
+                self.project.height = h;
+            }
             self.project.fps = fps;
+        }
+    }
+
+    /// Sets the project canvas preset (`None` = Auto from timeline, `Some((w, h))` = fixed custom canvas).
+    pub fn set_canvas_preset(&mut self, preset: Option<(u32, u32)>) {
+        match preset {
+            None => {
+                let (target_w, target_h, target_fps) = self
+                    .project
+                    .primary_video_specs()
+                    .unwrap_or((1920, 1080, self.project.fps));
+                if !self.project.custom_canvas
+                    && self.project.width == target_w
+                    && self.project.height == target_h
+                {
+                    return;
+                }
+                self.push_undo_snapshot();
+                self.project.custom_canvas = false;
+                self.project.width = target_w;
+                self.project.height = target_h;
+                self.project.fps = target_fps;
+            }
+            Some((w, h)) => {
+                if self.project.custom_canvas
+                    && self.project.width == w
+                    && self.project.height == h
+                {
+                    return;
+                }
+                self.push_undo_snapshot();
+                self.project.custom_canvas = true;
+                self.project.width = w;
+                self.project.height = h;
+            }
         }
     }
 
@@ -216,6 +262,8 @@ impl YuiCutApp {
             }
             self.audio_waveforms.remove(id);
             self.analyzed_asset_ids.remove(id);
+            self.proxy_paths.remove(id);
+            self.proxy_generating.remove(id);
             self.frame_cache.remove_asset(*id);
         }
 
@@ -321,5 +369,105 @@ impl YuiCutApp {
         self.refresh_missing_assets();
         self.sync_project_specs_from_timeline();
         tracing::info!("Medios eliminados: {removed}");
+    }
+
+    pub fn queue_proxy_for_asset(&mut self, asset_id: Uuid) {
+        if !self.ffmpeg_ready || self.missing_asset_ids.contains(&asset_id) {
+            return;
+        }
+        let Some(asset) = self.project.find_asset(asset_id).cloned() else {
+            return;
+        };
+        if asset.kind != MediaKind::Video {
+            return;
+        }
+        if self.proxy_generating.contains(&asset_id)
+            || self
+                .proxy_paths
+                .get(&asset_id)
+                .is_some_and(|p| p.is_file())
+        {
+            return;
+        }
+        let dst_path = self.proxies_dir.join(format!("{asset_id}.mp4"));
+        if dst_path.is_file() {
+            self.proxy_paths.insert(asset_id, dst_path);
+            if self.prefs.use_proxies {
+                self.invalidate_asset_preview_cache(asset_id);
+            }
+            return;
+        }
+        self.proxy_generating.insert(asset_id);
+        let _ = self.proxy_job_tx.send(ProxyJob {
+            asset_id,
+            src_path: asset.path,
+            dst_path,
+        });
+    }
+
+    pub fn refresh_existing_proxies(&mut self) {
+        self.proxy_paths.clear();
+        for asset in &self.project.assets {
+            if asset.kind == MediaKind::Video {
+                let candidate = self.proxies_dir.join(format!("{}.mp4", asset.id));
+                if candidate.is_file() {
+                    self.proxy_paths.insert(asset.id, candidate);
+                }
+            }
+        }
+    }
+
+    pub fn invalidate_asset_preview_cache(&mut self, asset_id: Uuid) {
+        self.frame_cache.remove_asset(asset_id);
+        self.pending_keys.retain(|k| k.asset_id != asset_id);
+        self.video_streams.retain(|_, stream| {
+            let drop_it = stream
+                .active_key()
+                .is_some_and(|k| k.asset_id == asset_id);
+            if drop_it {
+                stream.stop();
+                false
+            } else {
+                true
+            }
+        });
+        if self.is_playing {
+            self.start_video_streams_at_playhead();
+        }
+    }
+
+    pub fn invalidate_all_video_preview_caches(&mut self) {
+        let video_ids: Vec<Uuid> = self
+            .project
+            .assets
+            .iter()
+            .filter(|a| a.kind == MediaKind::Video)
+            .map(|a| a.id)
+            .collect();
+        for id in video_ids {
+            self.frame_cache.remove_asset(id);
+        }
+        self.pending_keys.clear();
+        self.stop_all_video_streams();
+        if self.is_playing {
+            self.start_video_streams_at_playhead();
+        }
+    }
+
+    pub fn clear_proxy_cache(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.proxies_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        self.proxy_paths.clear();
+        self.invalidate_all_video_preview_caches();
     }
 }

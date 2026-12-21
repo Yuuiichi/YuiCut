@@ -172,6 +172,154 @@ fn inspector_slider_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn show_transition_section(
+    ui: &mut Ui,
+    t: &'static crate::i18n::Strings,
+    edited: &yuicut_core::Clip,
+    prev_clip_info: Option<(yuicut_core::TimeUs, bool)>,
+    pending_transition_edit: &mut Option<(
+        Option<yuicut_core::ClipTransition>,
+        bool,
+        Option<&'static str>,
+    )>,
+    active_continuous_key: &mut Option<&'static str>,
+) {
+    let can_apply = prev_clip_info.is_some_and(|(_, locked)| !locked);
+    let is_locked = prev_clip_info.is_some_and(|(_, locked)| locked);
+    let current_dur_or_500ms = edited
+        .transition_in
+        .map(|tr| tr.duration_us)
+        .unwrap_or(yuicut_core::DEFAULT_TRANSITION_DURATION_US);
+
+    inspector_card(ui, |ui| {
+        section_header(ui, Icon::Blend, t.insp_transition_card, ACCENT_PURPLE_LIGHT);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(t.insp_transition_tip)
+                .size(10.5)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if ui
+                .add_enabled_ui(!is_locked, |ui| {
+                    inspector_chip(ui, t.insp_transition_none, edited.transition_in.is_none())
+                })
+                .inner
+                .clicked()
+            {
+                *pending_transition_edit = Some((None, true, None));
+            }
+            let is_crossfade = matches!(
+                edited.transition_in.map(|tr| tr.kind),
+                Some(yuicut_core::TransitionKind::Crossfade)
+            );
+            if ui
+                .add_enabled_ui(can_apply, |ui| {
+                    inspector_chip(ui, t.insp_transition_crossfade, is_crossfade)
+                })
+                .inner
+                .clicked()
+            {
+                *pending_transition_edit = Some((
+                    Some(yuicut_core::ClipTransition {
+                        kind: yuicut_core::TransitionKind::Crossfade,
+                        duration_us: current_dur_or_500ms,
+                    }),
+                    true,
+                    None,
+                ));
+            }
+            let is_dip = matches!(
+                edited.transition_in.map(|tr| tr.kind),
+                Some(yuicut_core::TransitionKind::DipToBlack)
+            );
+            if ui
+                .add_enabled_ui(can_apply, |ui| {
+                    inspector_chip(ui, t.insp_transition_dip_to_black, is_dip)
+                })
+                .inner
+                .clicked()
+            {
+                *pending_transition_edit = Some((
+                    Some(yuicut_core::ClipTransition {
+                        kind: yuicut_core::TransitionKind::DipToBlack,
+                        duration_us: current_dur_or_500ms,
+                    }),
+                    true,
+                    None,
+                ));
+            }
+        });
+
+        if let Some(tr) = edited.transition_in {
+            ui.add_space(6.0);
+            let prev_dur = prev_clip_info
+                .map(|(d, _)| d)
+                .unwrap_or(edited.duration_us);
+            let max_secs = match tr.kind {
+                yuicut_core::TransitionKind::Crossfade => {
+                    ((prev_dur.min(edited.duration_us) / 2) as f32 / 1_000_000.0).clamp(0.1, 3.0)
+                }
+                yuicut_core::TransitionKind::DipToBlack => {
+                    (prev_dur.min(edited.duration_us) as f32 / 1_000_000.0).clamp(0.1, 3.0)
+                }
+            };
+            let mut dur_s = (tr.duration_us as f32 / 1_000_000.0).clamp(0.1, max_secs);
+            let res = inspector_slider_row(
+                ui,
+                t.insp_transition_duration,
+                &mut dur_s,
+                0.1..=max_secs,
+                2,
+                "s",
+            );
+            if res.active {
+                *active_continuous_key = Some("transition_duration");
+            }
+            if res.changed {
+                let dur_us = (dur_s as f64 * 1_000_000.0).round() as yuicut_core::TimeUs;
+                *pending_transition_edit = Some((
+                    Some(yuicut_core::ClipTransition {
+                        kind: tr.kind,
+                        duration_us: dur_us,
+                    }),
+                    false,
+                    Some("transition_duration"),
+                ));
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for secs in [0.3_f32, 0.5, 1.0, 1.5] {
+                    let target_us = (secs as f64 * 1_000_000.0).round() as yuicut_core::TimeUs;
+                    let active = (tr.duration_us - target_us).abs() < 25_000;
+                    let enabled = secs <= max_secs + 0.001 && !is_locked;
+                    if ui
+                        .add_enabled_ui(enabled, |ui| {
+                            inspector_chip(ui, &format!("{secs:.1}s"), active)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        *pending_transition_edit = Some((
+                            Some(yuicut_core::ClipTransition {
+                                kind: tr.kind,
+                                duration_us: target_us,
+                            }),
+                            true,
+                            None,
+                        ));
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_fade_section(
     ui: &mut Ui,
     t: &'static crate::i18n::Strings,
@@ -315,6 +463,19 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
     let mut discrete_change = false;
     let mut changed_continuous_key: Option<&'static str> = None;
     let mut active_continuous_key: Option<&'static str> = None;
+    let mut pending_transition_edit: Option<(
+        Option<yuicut_core::ClipTransition>,
+        bool,
+        Option<&'static str>,
+    )> = None;
+    let prev_clip_info: Option<(yuicut_core::TimeUs, bool)> = app
+        .project
+        .tracks
+        .get(track_idx)
+        .and_then(|track| {
+            yuicut_core::find_previous_adjacent_or_overlapping_clip(track, clip_id)
+                .map(|prev_idx| (track.clips[prev_idx].duration_us, track.locked))
+        });
 
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -756,7 +917,17 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                 }
             });
 
-            // Card C: Animación (Fade)
+            // Card C: Transition & Animación (Fade)
+            if prev_clip_info.is_some() || edited.transition_in.is_some() {
+                show_transition_section(
+                    ui,
+                    t,
+                    &edited,
+                    prev_clip_info,
+                    &mut pending_transition_edit,
+                    &mut active_continuous_key,
+                );
+            }
             show_fade_section(
                 ui,
                 t,
@@ -863,6 +1034,40 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                     });
                 }
 
+                let clip_has_audio = track_kind == yuicut_core::TrackKind::Audio
+                    || edited
+                        .asset_id()
+                        .and_then(|id| app.project.find_asset(id))
+                        .is_some_and(|a| a.has_audio);
+                if !edited.audio_detached && clip_has_audio {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        if ui
+                            .checkbox(
+                                &mut edited.audio_denoise,
+                                RichText::new(t.insp_audio_denoise).size(11.5),
+                            )
+                            .on_hover_text(t.insp_audio_denoise_tip)
+                            .changed()
+                        {
+                            changed = true;
+                            discrete_change = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut edited.audio_normalize,
+                                RichText::new(t.insp_audio_normalize).size(11.5),
+                            )
+                            .on_hover_text(t.insp_audio_normalize_tip)
+                            .changed()
+                        {
+                            changed = true;
+                            discrete_change = true;
+                        }
+                    });
+                }
+
                 if edited.audio_detached {
                     ui.add_space(2.0);
                     ui.label(
@@ -874,6 +1079,20 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
             });
 
             if track_kind != yuicut_core::TrackKind::Audio {
+                let fill_scale = edited
+                    .asset_id()
+                    .and_then(|id| app.project.find_asset(id))
+                    .filter(|a| a.width > 0 && a.height > 0)
+                    .map(|a| {
+                        let proj_aspect =
+                            app.project.width.max(1) as f32 / app.project.height.max(1) as f32;
+                        let asset_aspect = a.width as f32 / a.height as f32;
+                        (proj_aspect / asset_aspect)
+                            .max(asset_aspect / proj_aspect)
+                            .clamp(0.1, 4.0)
+                    })
+                    .unwrap_or(1.0);
+
                 inspector_card(ui, |ui| {
                     section_header(
                         ui,
@@ -958,9 +1177,111 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                         changed_continuous_key = Some("transform_rotation");
                     }
 
+                    ui.add_space(4.0);
+                    let mut crop_l_pct = edited.transform.crop_left * 100.0;
+                    let cl_res = inspector_slider_row(
+                        ui,
+                        t.insp_crop_left,
+                        &mut crop_l_pct,
+                        0.0..=45.0,
+                        1,
+                        "%",
+                    );
+                    if cl_res.active {
+                        active_continuous_key = Some("transform_crop_l");
+                    }
+                    if cl_res.changed {
+                        edited.transform.crop_left = (crop_l_pct / 100.0).clamp(0.0, 0.45);
+                        changed = true;
+                        changed_continuous_key = Some("transform_crop_l");
+                    }
+
+                    ui.add_space(2.0);
+                    let mut crop_r_pct = edited.transform.crop_right * 100.0;
+                    let cr_res = inspector_slider_row(
+                        ui,
+                        t.insp_crop_right,
+                        &mut crop_r_pct,
+                        0.0..=45.0,
+                        1,
+                        "%",
+                    );
+                    if cr_res.active {
+                        active_continuous_key = Some("transform_crop_r");
+                    }
+                    if cr_res.changed {
+                        edited.transform.crop_right = (crop_r_pct / 100.0).clamp(0.0, 0.45);
+                        changed = true;
+                        changed_continuous_key = Some("transform_crop_r");
+                    }
+
+                    ui.add_space(2.0);
+                    let mut crop_t_pct = edited.transform.crop_top * 100.0;
+                    let ct_res = inspector_slider_row(
+                        ui,
+                        t.insp_crop_top,
+                        &mut crop_t_pct,
+                        0.0..=45.0,
+                        1,
+                        "%",
+                    );
+                    if ct_res.active {
+                        active_continuous_key = Some("transform_crop_t");
+                    }
+                    if ct_res.changed {
+                        edited.transform.crop_top = (crop_t_pct / 100.0).clamp(0.0, 0.45);
+                        changed = true;
+                        changed_continuous_key = Some("transform_crop_t");
+                    }
+
+                    ui.add_space(2.0);
+                    let mut crop_b_pct = edited.transform.crop_bottom * 100.0;
+                    let cb_res = inspector_slider_row(
+                        ui,
+                        t.insp_crop_bottom,
+                        &mut crop_b_pct,
+                        0.0..=45.0,
+                        1,
+                        "%",
+                    );
+                    if cb_res.active {
+                        active_continuous_key = Some("transform_crop_b");
+                    }
+                    if cb_res.changed {
+                        edited.transform.crop_bottom = (crop_b_pct / 100.0).clamp(0.0, 0.45);
+                        changed = true;
+                        changed_continuous_key = Some("transform_crop_b");
+                    }
+
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let is_fit = (edited.transform.scale - 1.0).abs() < 0.01
+                            && edited.transform.pos_x.abs() < 0.01
+                            && edited.transform.pos_y.abs() < 0.01;
+                        if inspector_chip(ui, t.insp_fit, is_fit)
+                            .on_hover_text(t.insp_fit_tip)
+                            .clicked()
+                        {
+                            edited.transform.scale = 1.0;
+                            edited.transform.pos_x = 0.0;
+                            edited.transform.pos_y = 0.0;
+                            changed = true;
+                            discrete_change = true;
+                        }
+                        let is_fill = (edited.transform.scale - fill_scale).abs() < 0.01
+                            && edited.transform.pos_x.abs() < 0.01
+                            && edited.transform.pos_y.abs() < 0.01;
+                        if inspector_chip(ui, t.insp_fill, is_fill)
+                            .on_hover_text(t.insp_fill_tip)
+                            .clicked()
+                        {
+                            edited.transform.scale = fill_scale;
+                            edited.transform.pos_x = 0.0;
+                            edited.transform.pos_y = 0.0;
+                            changed = true;
+                            discrete_change = true;
+                        }
                         if inspector_chip(ui, t.insp_flip_h, edited.transform.flip_h).clicked() {
                             edited.transform.flip_h = !edited.transform.flip_h;
                             changed = true;
@@ -984,8 +1305,94 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                         }
                     });
                 });
+
+                inspector_card(ui, |ui| {
+                    section_header(ui, Icon::Sun, t.insp_color_card, ACCENT_PURPLE_LIGHT);
+                    ui.add_space(6.0);
+
+                    let mut bright_pct = edited.color_adjust.brightness * 100.0;
+                    let br_res = inspector_slider_row(
+                        ui,
+                        t.insp_brightness,
+                        &mut bright_pct,
+                        -50.0..=50.0,
+                        0,
+                        "%",
+                    );
+                    if br_res.active {
+                        active_continuous_key = Some("color_brightness");
+                    }
+                    if br_res.changed {
+                        edited.color_adjust.brightness = (bright_pct / 100.0).clamp(-0.5, 0.5);
+                        changed = true;
+                        changed_continuous_key = Some("color_brightness");
+                    }
+
+                    ui.add_space(2.0);
+                    let mut contrast_pct = edited.color_adjust.contrast * 100.0;
+                    let ct_res = inspector_slider_row(
+                        ui,
+                        t.insp_contrast,
+                        &mut contrast_pct,
+                        50.0..=200.0,
+                        0,
+                        "%",
+                    );
+                    if ct_res.active {
+                        active_continuous_key = Some("color_contrast");
+                    }
+                    if ct_res.changed {
+                        edited.color_adjust.contrast = (contrast_pct / 100.0).clamp(0.5, 2.0);
+                        changed = true;
+                        changed_continuous_key = Some("color_contrast");
+                    }
+
+                    ui.add_space(2.0);
+                    let mut sat_pct = edited.color_adjust.saturation * 100.0;
+                    let st_res = inspector_slider_row(
+                        ui,
+                        t.insp_saturation,
+                        &mut sat_pct,
+                        0.0..=200.0,
+                        0,
+                        "%",
+                    );
+                    if st_res.active {
+                        active_continuous_key = Some("color_saturation");
+                    }
+                    if st_res.changed {
+                        edited.color_adjust.saturation = (sat_pct / 100.0).clamp(0.0, 2.0);
+                        changed = true;
+                        changed_continuous_key = Some("color_saturation");
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !edited.color_adjust.is_identity(),
+                                Button::new(RichText::new(t.reset).size(11.0)),
+                            )
+                            .clicked()
+                        {
+                            edited.color_adjust = yuicut_core::ColorAdjust::default();
+                            changed = true;
+                            discrete_change = true;
+                        }
+                    });
+                });
             }
 
+            if prev_clip_info.is_some() || edited.transition_in.is_some() {
+                show_transition_section(
+                    ui,
+                    t,
+                    &edited,
+                    prev_clip_info,
+                    &mut pending_transition_edit,
+                    &mut active_continuous_key,
+                );
+            }
             show_fade_section(
                 ui,
                 t,
@@ -999,12 +1406,16 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
         }
     });
 
-    if changed {
+    if let Some((new_tr, is_discrete, cont_key)) = pending_transition_edit {
+        app.set_clip_transition_with_undo(clip_id, new_tr, is_discrete, cont_key);
+    } else if changed {
         let audio_needs_restart = edited.volume != original.volume
             || edited.fade_in_us != original.fade_in_us
             || edited.fade_out_us != original.fade_out_us
             || edited.duration_us != original.duration_us
-            || (edited.speed - original.speed).abs() > 0.001;
+            || (edited.speed - original.speed).abs() > 0.001
+            || edited.audio_denoise != original.audio_denoise
+            || edited.audio_normalize != original.audio_normalize;
         app.commit_inspector_edit(
             clip_id,
             edited,

@@ -367,6 +367,7 @@ fn test_video_playback_stream_60fps() {
         asset_id: asset.id,
         max_width: 0,
         speed_milli: 1000,
+        color_key: yuicut_core::ColorAdjust::default().cache_key(),
     };
     stream.start(
         &backend.ffmpeg_path,
@@ -376,6 +377,7 @@ fn test_video_playback_stream_60fps() {
         0,
         asset.duration_us,
         1.0,
+        yuicut_core::ColorAdjust::default(),
         || {},
     );
     assert!(stream.active_fps() >= 59.0);

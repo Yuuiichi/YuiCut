@@ -123,6 +123,27 @@ pub fn show_preferences_modal(app: &mut YuiCutApp, ctx: &Context) {
                     ui.end_row();
                 });
 
+            ui.separator();
+            if ui
+                .checkbox(&mut app.prefs.use_proxies, t.prefs_use_proxies)
+                .changed()
+            {
+                changed = true;
+                app.invalidate_all_video_preview_caches();
+            }
+            if ui
+                .checkbox(
+                    &mut app.prefs.auto_proxy_over_1080p,
+                    t.prefs_auto_proxy_over_1080p,
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui.button(t.prefs_clear_proxy_cache).clicked() {
+                app.clear_proxy_cache();
+            }
+
             ui.label(RichText::new(t.prefs_portable_hint).size(11.0).color(TEXT_MUTED));
 
             ui.separator();

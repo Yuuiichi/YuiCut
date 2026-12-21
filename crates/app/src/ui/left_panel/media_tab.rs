@@ -418,6 +418,7 @@ pub(super) fn show_media_tab(
     let mut pending_delete: Option<Vec<uuid::Uuid>> = None;
     let mut pending_append: Option<uuid::Uuid> = None;
     let mut pending_relink: Option<uuid::Uuid> = None;
+    let mut pending_proxy: Option<uuid::Uuid> = None;
 
     let scroll_out = ScrollArea::vertical()
         .id_salt("media_list_scroll")
@@ -550,6 +551,52 @@ pub(super) fn show_media_tab(
                                         dur_galley,
                                         Color32::WHITE,
                                     );
+
+                                    // Bottom-left proxy badge for Video assets
+                                    if asset.kind == MediaKind::Video {
+                                        let is_generating = app.proxy_generating.contains(&asset.id);
+                                        let has_proxy = app
+                                            .proxy_paths
+                                            .get(&asset.id)
+                                            .is_some_and(|p| p.is_file());
+                                        if is_generating || has_proxy {
+                                            let (badge_text, badge_bg) = if is_generating {
+                                                (
+                                                    t.media_proxy_generating_badge,
+                                                    Color32::from_rgba_unmultiplied(180, 120, 24, 215),
+                                                )
+                                            } else if app.prefs.use_proxies {
+                                                (
+                                                    t.media_proxy_badge,
+                                                    Color32::from_rgba_unmultiplied(20, 148, 136, 220),
+                                                )
+                                            } else {
+                                                (
+                                                    t.media_proxy_badge,
+                                                    Color32::from_rgba_unmultiplied(70, 76, 90, 200),
+                                                )
+                                            };
+                                            let px_galley = p.layout_no_wrap(
+                                                badge_text.to_string(),
+                                                egui::FontId::proportional(9.0),
+                                                Color32::WHITE,
+                                            );
+                                            let px_sz = px_galley.size() + Vec2::new(7.0, 3.0);
+                                            let px_rect = Rect::from_min_size(
+                                                egui::pos2(
+                                                    thumb_rect.left() + 4.0,
+                                                    thumb_rect.bottom() - px_sz.y - 4.0,
+                                                ),
+                                                px_sz,
+                                            );
+                                            p.rect_filled(px_rect, CornerRadius::same(3), badge_bg);
+                                            p.galley(
+                                                px_rect.min + Vec2::new(3.5, 1.5),
+                                                px_galley,
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                    }
 
                                     // Top-left missing badge
                                     if is_missing {
@@ -704,6 +751,18 @@ pub(super) fn show_media_tab(
                         card_resp.context_menu(|ui| {
                             if is_missing && ui.button(t.media_relocate_btn).clicked() {
                                 pending_relink = Some(asset.id);
+                                ui.close_menu();
+                            }
+                            if !is_missing
+                                && asset.kind == MediaKind::Video
+                                && !app.proxy_generating.contains(&asset.id)
+                                && !app
+                                    .proxy_paths
+                                    .get(&asset.id)
+                                    .is_some_and(|p| p.is_file())
+                                && ui.button(t.media_generate_proxy).clicked()
+                            {
+                                pending_proxy = Some(asset.id);
                                 ui.close_menu();
                             }
                             if is_selected && app.selected_media_ids.len() > 1 {
@@ -902,6 +961,10 @@ pub(super) fn show_media_tab(
 
     if let Some(asset_id) = pending_append {
         app.append_asset_to_timeline(asset_id);
+    }
+
+    if let Some(asset_id) = pending_proxy {
+        app.queue_proxy_for_asset(asset_id);
     }
 
     if let Some(ids) = pending_delete {

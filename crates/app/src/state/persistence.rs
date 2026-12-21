@@ -3,12 +3,24 @@ use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const MAX_RECENT_PROJECTS: usize = 10;
+
+fn default_use_proxies() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
     pub language: Language,
     pub default_preview_max_width: u32,
     pub autosave_interval_secs: u64,
+    #[serde(default)]
+    pub recent_projects: Vec<PathBuf>,
+    #[serde(default = "default_use_proxies")]
+    pub use_proxies: bool,
+    #[serde(default)]
+    pub auto_proxy_over_1080p: bool,
 }
 
 impl Default for AppPreferences {
@@ -17,6 +29,9 @@ impl Default for AppPreferences {
             language: Language::En,
             default_preview_max_width: 0,
             autosave_interval_secs: AUTOSAVE_INTERVAL_SECS,
+            recent_projects: Vec::new(),
+            use_proxies: true,
+            auto_proxy_over_1080p: false,
         }
     }
 }
@@ -27,7 +42,42 @@ pub fn default_prefs_path() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|dir| dir.join("yuicut_prefs.json")))
 }
 
+pub fn default_proxies_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("proxies")))
+        .unwrap_or_else(|| PathBuf::from("proxies"))
+}
+
+pub fn default_media_cache_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("media_cache")))
+        .unwrap_or_else(|| PathBuf::from("media_cache"))
+}
+
 impl AppPreferences {
+    pub fn record_recent_project(&mut self, path: &Path) {
+        #[cfg(windows)]
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        self.recent_projects.retain(|existing| {
+            #[cfg(windows)]
+            {
+                existing.to_string_lossy().to_ascii_lowercase() != key
+            }
+            #[cfg(not(windows))]
+            {
+                existing != path
+            }
+        });
+        self.recent_projects.insert(0, path.to_path_buf());
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+    }
+
+    pub fn clear_recent_projects(&mut self) {
+        self.recent_projects.clear();
+    }
+
     pub fn load_from(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -69,6 +119,11 @@ impl YuiCutApp {
             return false;
         };
         self.prefs.save_to(path)
+    }
+
+    pub fn record_recent_project(&mut self, path: &Path) {
+        self.prefs.record_recent_project(path);
+        self.save_preferences();
     }
 
     pub fn window_title(&self) -> String {
@@ -186,6 +241,8 @@ impl YuiCutApp {
         self.playhead_us = 0;
         self.retire_all_media_textures();
         self.missing_asset_ids.clear();
+        self.proxy_paths.clear();
+        self.proxy_generating.clear();
         self.selected_media_ids.clear();
         self.media_last_selected_id = None;
         self.media_marquee = None;
@@ -216,6 +273,8 @@ impl YuiCutApp {
         self.pending_imports = 0;
         self.inspector_edit_session = None;
         self.project = proj;
+        self.proxy_generating.clear();
+        self.refresh_existing_proxies();
         self.refresh_missing_assets();
         let thumb_assets: Vec<MediaAsset> = self
             .project

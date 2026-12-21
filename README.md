@@ -9,7 +9,7 @@
   <a href="https://ko-fi.com/yuuiichi"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Ko-fi" /></a>
 </p>
 
-> **Beta:** `v0.1.0-beta.1`
+> **Beta:** `v0.2.0-beta`
 
 A native **Rust** desktop video editor (`eframe`/`egui` + `wgpu` + FFmpeg) focused on speed, low resource usage, and a clean dark interface inspired by modern professional editors.
 
@@ -29,24 +29,27 @@ Future additions will focus on Quality-of-Life (QoL) improvements and standard v
   <img src="assets/screenshots/export-modal.png" alt="YuiCut Smart MP4 Export Modal with GPU Detection and Discord Compression" width="460" />
 </p>
 
-## Current Features (v0.1.0-beta.1)
+## Current Features (v0.2.0-beta)
 
-- **Smooth original-quality preview**: streaming playback (up to 60 fps depending on the source), synchronized audio, integrated volume control, and a fixed transport bar.
-- **Multi-track timeline**:
+- **Smooth original-quality preview & 720p proxies**: streaming playback (up to 60 fps depending on the source), synchronized audio with a **stereo VU meter (L/R)**, frame snapshot export (PNG/JPG), and on-demand or automatic (>1080p) **720p proxy generation**.
+- **Social-ready canvas & video controls**:
+  - Aspect ratio presets: **Auto**, **16:9 (1920×1080)**, **9:16 (1080×1920)** for Shorts/Reels/TikTok, and **1:1 (1080×1080)**.
+  - **Transform & Crop**: Scale, Rotation, Flip H/V, Crop (L/R/T/B), and quick **Fit / Fill** canvas buttons.
+  - **Color adjustments**: Brightness, Contrast, and Saturation.
+- **Multi-track timeline & transitions**:
   - **Text**, **Video**, and **Audio** tracks with video filmstrip thumbnails, visible audio waveforms, and a vertical per-clip volume bar.
-  - Add tracks above/below, collapse/expand, mute, hide, and lock directly from the track header.
-  - **Reorder tracks** by dragging the 6-dot grip handle on the left side of the track header.
-  - **Resize track height** by dragging the bottom border of the track header.
+  - **Clip transitions**: **Crossfade** and **Dip to Black** with adjustable duration.
+  - Add tracks above/below, collapse/expand, mute, hide, lock, **reorder tracks** (6-dot grip), and **resize track height**.
   - Mouse-wheel zoom over the time ruler and magnetic snapping to clip edges.
 - **Fast editing workflow**:
   - Split at the playhead with `S` / `Ctrl + B` or the draggable scissors button (horizontal and vertical).
   - Toggleable **auto-close gaps** mode that closes gaps on cut/delete and moves the playhead to the start of the shifted clip.
   - Linear fade-in and fade-out adjustable directly from clip corners or the Inspector.
-  - Detach audio and video from the right-click context menu.
-  - Undo/Redo (`Ctrl + Z` / `Ctrl + Y`).
-- **On-screen text & titles**:
-  - Quick `+` button on text tracks and built-in presets.
-  - Drag text directly on the preview and double-click to edit in place.
+  - Audio tools: detach audio/video, **noise reduction** (80 Hz high-pass + FFT denoise), and **loudness normalization** (-16 LUFS).
+  - Undo/Redo (`Ctrl + Z` / `Ctrl + Y`), **Open Recent** projects, **Keyboard Shortcuts (`F1`)**, and bilingual UI (**English / Spanish**) via portable Preferences (`Ctrl + ,`).
+- **On-screen text, titles & subtitles (`.srt`)**:
+  - Quick `+` button on text tracks, built-in presets, drag on preview, and double-click to edit in place.
+  - **Import & Export `.srt` subtitles**.
   - Card-based **Inspector** with high-contrast sliders, color swatches, background box, opacity, duration, quick alignment, and fades.
 - **Media Library**:
   - Import via button, clicking empty space, or dragging files from Windows Explorer.

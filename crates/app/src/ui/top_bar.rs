@@ -1,10 +1,11 @@
-use crate::state::{ExportState, PendingConfirmAction, YuiCutApp};
+use crate::state::{ExportScope, ExportState, HelpModalTab, PendingConfirmAction, YuiCutApp};
 use crate::theme::{
     ACCENT_PURPLE, ACCENT_PURPLE_LIGHT, BG_DARKEST, BG_PANEL, BORDER_SUBTLE, ERROR, TEXT_MUTED,
     TEXT_PRIMARY,
 };
 use crate::ui::icons::{icon_text_button, Icon};
 use egui::{Align2, Button, Color32, Context, CornerRadius, Frame, Margin, RichText, Stroke, TopBottomPanel, Window};
+use std::path::PathBuf;
 use yuicut_core::{load_project, save_project};
 
 pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
@@ -60,6 +61,39 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                             open_project_dialog(app);
                         }
                     }
+                    ui.menu_button(t.menu_open_recent, |ui| {
+                        let recents = app.prefs.recent_projects.clone();
+                        if recents.is_empty() {
+                            ui.add_enabled(false, egui::Label::new(t.menu_no_recent_projects));
+                        } else {
+                            for path in recents {
+                                let label = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| path.display().to_string());
+                                if ui
+                                    .button(label)
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                    if app.project_dirty || app.is_export_running() {
+                                        app.pending_confirm =
+                                            Some(PendingConfirmAction::OpenRecent(path));
+                                    } else {
+                                        open_project_from_path(app, path);
+                                    }
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(t.menu_clear_recent).clicked() {
+                            app.prefs.clear_recent_projects();
+                            app.save_preferences();
+                            ui.close_menu();
+                        }
+                    });
                     if ui.button(t.menu_save_project).clicked() {
                         ui.close_menu();
                         save_current_project(app, false);
@@ -67,6 +101,30 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                     if ui.button(t.menu_save_as).clicked() {
                         ui.close_menu();
                         save_current_project(app, true);
+                    }
+                    ui.separator();
+                    if ui.button(t.menu_import_srt).clicked() {
+                        ui.close_menu();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter(t.filter_subtitles, &["srt"])
+                            .pick_file()
+                        {
+                            if let Err(e) = app.import_srt(&path) {
+                                tracing::warn!("Error importing SRT: {e}");
+                            }
+                        }
+                    }
+                    if ui.button(t.menu_export_srt).clicked() {
+                        ui.close_menu();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(format!("{}.srt", app.project.name))
+                            .add_filter(t.filter_subtitles, &["srt"])
+                            .save_file()
+                        {
+                            if let Err(e) = app.export_srt(&path) {
+                                tracing::warn!("Error exporting SRT: {e}");
+                            }
+                        }
                     }
                 });
 
@@ -139,6 +197,20 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                     }
                 });
 
+                // Help menu
+                ui.menu_button(t.menu_help, |ui| {
+                    if ui.button(t.menu_shortcuts).clicked() {
+                        app.help_modal_open = true;
+                        app.help_modal_tab = HelpModalTab::Shortcuts;
+                        ui.close_menu();
+                    }
+                    if ui.button(t.menu_about).clicked() {
+                        app.help_modal_open = true;
+                        app.help_modal_tab = HelpModalTab::About;
+                        ui.close_menu();
+                    }
+                });
+
                 ui.separator();
                 let fps_str = if (app.project.fps - app.project.fps.round()).abs() < 0.05 {
                     format!("{:.0}", app.project.fps.round())
@@ -154,6 +226,73 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                     .color(TEXT_MUTED)
                     .size(12.0),
                 );
+                ui.add_space(6.0);
+                let canvas_selected_label = if !app.project.custom_canvas {
+                    t.canvas_preset_auto.to_string()
+                } else {
+                    match (app.project.width, app.project.height) {
+                        (1920, 1080) => "16:9".to_string(),
+                        (1080, 1920) => "9:16".to_string(),
+                        (1080, 1080) => "1:1".to_string(),
+                        (w, h) => format!("{w}x{h}"),
+                    }
+                };
+                let mut canvas_choice: Option<Option<(u32, u32)>> = None;
+                let canvas_combo_resp = ui.scope(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+                    ui.spacing_mut().interact_size.y = 22.0;
+                    egui::ComboBox::from_id_salt("canvas_preset_combo")
+                        .width(82.0)
+                        .selected_text(RichText::new(canvas_selected_label).size(12.0))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(!app.project.custom_canvas, t.canvas_preset_auto)
+                                .clicked()
+                            {
+                                canvas_choice = Some(None);
+                            }
+                            if ui
+                                .selectable_label(
+                                    app.project.custom_canvas
+                                        && app.project.width == 1920
+                                        && app.project.height == 1080,
+                                    t.canvas_preset_16_9,
+                                )
+                                .clicked()
+                            {
+                                canvas_choice = Some(Some((1920, 1080)));
+                            }
+                            if ui
+                                .selectable_label(
+                                    app.project.custom_canvas
+                                        && app.project.width == 1080
+                                        && app.project.height == 1920,
+                                    t.canvas_preset_9_16,
+                                )
+                                .clicked()
+                            {
+                                canvas_choice = Some(Some((1080, 1920)));
+                            }
+                            if ui
+                                .selectable_label(
+                                    app.project.custom_canvas
+                                        && app.project.width == 1080
+                                        && app.project.height == 1080,
+                                    t.canvas_preset_1_1,
+                                )
+                                .clicked()
+                            {
+                                canvas_choice = Some(Some((1080, 1080)));
+                            }
+                        })
+                });
+                canvas_combo_resp
+                    .inner
+                    .response
+                    .on_hover_text(t.canvas_preset_tip);
+                if let Some(preset) = canvas_choice {
+                    app.set_canvas_preset(preset);
+                }
 
                 // Right-aligned Export primary action
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -163,10 +302,9 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                     {
                         app.stop_playback();
                         app.sync_project_specs_from_timeline();
-                        let (base_w, base_h, base_fps) = app
-                            .project
-                            .primary_video_specs()
-                            .unwrap_or((app.project.width, app.project.height, app.project.fps));
+                        let base_w = app.project.width;
+                        let base_h = app.project.height;
+                        let base_fps = app.project.fps;
                         app.export_modal.open = true;
                         if app.export_modal.video_title.trim().is_empty() {
                             app.export_modal.video_title = app.project.name.clone();
@@ -185,8 +323,11 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                         app.export_modal.width = base_w;
                         app.export_modal.height = base_h;
                         app.export_modal.fps = base_fps;
-                        app.export_modal.export_range_only =
-                            app.project.resolved_export_range().is_some();
+                        app.export_modal.scope = if app.project.resolved_export_range().is_some() {
+                            ExportScope::InOutRange
+                        } else {
+                            ExportScope::FullTimeline
+                        };
                         if !matches!(app.export_modal.state, ExportState::Running { .. }) {
                             app.export_modal.state = ExportState::Idle;
                             if !app.export_modal.user_selected_cpu {
@@ -214,7 +355,8 @@ pub fn save_current_project(app: &mut YuiCutApp, force_dialog: bool) -> bool {
     if let Some(path) = target {
         match save_project(&app.project, &path) {
             Ok(()) => {
-                app.project_path = Some(path);
+                app.project_path = Some(path.clone());
+                app.record_recent_project(&path);
                 app.mark_clean();
                 app.remove_autosave_file();
                 return true;
@@ -227,34 +369,42 @@ pub fn save_current_project(app: &mut YuiCutApp, force_dialog: bool) -> bool {
     false
 }
 
+pub fn open_project_from_path(app: &mut YuiCutApp, path: PathBuf) -> bool {
+    match load_project(&path) {
+        Ok(proj) => {
+            app.load_project_into_state(proj, Some(path.clone()));
+            app.record_recent_project(&path);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("Error al abrir proyecto: {e}");
+            false
+        }
+    }
+}
+
 pub fn open_project_dialog(app: &mut YuiCutApp) -> bool {
     if let Some(path) = rfd::FileDialog::new()
         .add_filter("YuiCut Project", &["json"])
         .pick_file()
     {
-        match load_project(&path) {
-            Ok(proj) => {
-                app.load_project_into_state(proj, Some(path));
-                return true;
-            }
-            Err(e) => {
-                tracing::warn!("Error al abrir proyecto: {e}");
-            }
-        }
+        return open_project_from_path(app, path);
     }
     false
 }
 
 pub fn show_unsaved_confirm_modal(app: &mut YuiCutApp, ctx: &Context) {
-    let Some(action) = app.pending_confirm else {
+    let Some(action) = app.pending_confirm.clone() else {
         return;
     };
 
     let t = app.t();
     let exporting = app.is_export_running();
-    let title = match action {
+    let title = match &action {
         PendingConfirmAction::NewProject => t.confirm_new_title,
-        PendingConfirmAction::OpenProject => t.confirm_open_title,
+        PendingConfirmAction::OpenProject | PendingConfirmAction::OpenRecent(_) => {
+            t.confirm_open_title
+        }
         PendingConfirmAction::ExitApp => t.confirm_exit_title,
     };
 
@@ -355,6 +505,9 @@ pub fn show_unsaved_confirm_modal(app: &mut YuiCutApp, ctx: &Context) {
         }
         PendingConfirmAction::OpenProject => {
             open_project_dialog(app);
+        }
+        PendingConfirmAction::OpenRecent(path) => {
+            open_project_from_path(app, path);
         }
         PendingConfirmAction::ExitApp => {
             app.remove_autosave_file();

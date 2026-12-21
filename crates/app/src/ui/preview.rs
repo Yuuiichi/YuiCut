@@ -28,11 +28,14 @@ fn transformed_quad_corners(
     let vp_w = vp_rect.width().max(1.0);
     let vp_h = vp_rect.height().max(1.0);
     let tex_aspect = tex_size.x.max(1.0) / tex_size.y.max(1.0);
-    let (base_w, base_h) = if vp_w / vp_h > tex_aspect {
+    let (fit_w, fit_h) = if vp_w / vp_h > tex_aspect {
         (vp_h * tex_aspect, vp_h)
     } else {
         (vp_w, vp_w / tex_aspect)
     };
+    let (cl, cr, ct, cb) = tr.clamped_crop();
+    let base_w = fit_w * (1.0 - cl - cr);
+    let base_h = fit_h * (1.0 - ct - cb);
     let s = tr.scale.clamp(0.1, 4.0);
     let hw = (base_w * s) * 0.5;
     let hh = (base_h * s) * 0.5;
@@ -85,6 +88,7 @@ fn measure_text_box(
 }
 
 pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context) {
+    app.update_vu_levels(ctx);
     let t = app.t();
     let active_clips = app.sync_preview_frames(ctx);
     let total_us = app.project.total_duration_us();
@@ -455,8 +459,9 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             let tr = &item.clip.transform;
             let corners = transformed_quad_corners(vp_rect, tex.size_vec2(), tr);
 
-            let (u0, u1) = if tr.flip_h { (1.0, 0.0) } else { (0.0, 1.0) };
-            let (v0, v1) = if tr.flip_v { (1.0, 0.0) } else { (0.0, 1.0) };
+            let (cl, cr, ct, cb) = tr.clamped_crop();
+            let (u0, u1) = if tr.flip_h { (1.0 - cr, cl) } else { (cl, 1.0 - cr) };
+            let (v0, v1) = if tr.flip_v { (1.0 - cb, ct) } else { (ct, 1.0 - cb) };
             let uvs = [
                 Pos2::new(u0, v0),
                 Pos2::new(u1, v0),
@@ -1034,13 +1039,112 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                     t.preview_mute_tip
                                 },
                             );
-                            right_left_x = vol_btn_resp.rect.left();
                             if vol_btn_resp.clicked() {
                                 app.preview_muted = !app.preview_muted;
                                 if !app.preview_muted && app.preview_volume <= 0.001 {
                                     app.preview_volume = 0.5;
                                 }
                                 app.sync_preview_audio_volume();
+                            }
+
+                            ui.add_space(6.0);
+                            let (vu_rect, vu_resp) =
+                                ui.allocate_exact_size(Vec2::new(72.0, 22.0), Sense::hover());
+                            if ui.is_rect_visible(vu_rect) {
+                                let p = ui.painter();
+                                p.rect_filled(vu_rect, CornerRadius::same(4), BG_DARKEST);
+                                p.rect_stroke(
+                                    vu_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let inner = vu_rect.shrink2(Vec2::new(4.0, 3.0));
+                                let label_w = 11.0;
+                                let row_gap = 2.0;
+                                let bar_h = ((inner.height() - row_gap) * 0.5).max(4.0);
+                                let bars_left = inner.left() + label_w;
+                                let bars_w = (inner.right() - bars_left).max(12.0);
+                                let l_rect = Rect::from_min_size(
+                                    Pos2::new(bars_left, inner.top()),
+                                    Vec2::new(bars_w, bar_h),
+                                );
+                                let r_rect = Rect::from_min_size(
+                                    Pos2::new(bars_left, inner.top() + bar_h + row_gap),
+                                    Vec2::new(bars_w, bar_h),
+                                );
+                                let label_font = FontId::monospace(8.5);
+                                p.text(
+                                    Pos2::new(inner.left() + 1.0, l_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "L",
+                                    label_font.clone(),
+                                    TEXT_MUTED,
+                                );
+                                p.text(
+                                    Pos2::new(inner.left() + 1.0, r_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "R",
+                                    label_font,
+                                    TEXT_MUTED,
+                                );
+                                const SEGMENTS: usize = 12;
+                                let draw_vu_bar = |rect: Rect, level: f32| {
+                                    let lvl = level.clamp(0.0, 1.0);
+                                    let gap = 1.5_f32;
+                                    let seg_w = ((rect.width() - gap * (SEGMENTS - 1) as f32)
+                                        / SEGMENTS as f32)
+                                        .max(1.0);
+                                    for i in 0..SEGMENTS {
+                                        let (r, g, b) = if i < 8 {
+                                            (46, 196, 118)
+                                        } else if i < 10 {
+                                            (245, 196, 48)
+                                        } else {
+                                            (239, 68, 68)
+                                        };
+                                        let threshold = (i as f32 + 0.35) / SEGMENTS as f32;
+                                        let lit = lvl >= threshold;
+                                        let col = if lit {
+                                            Color32::from_rgb(r, g, b)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(r, g, b, 42)
+                                        };
+                                        let x0 = rect.left() + i as f32 * (seg_w + gap);
+                                        let seg_rect = Rect::from_min_size(
+                                            Pos2::new(x0, rect.top()),
+                                            Vec2::new(seg_w, rect.height()),
+                                        );
+                                        p.rect_filled(seg_rect, CornerRadius::same(1), col);
+                                    }
+                                };
+                                draw_vu_bar(l_rect, app.vu_level_l);
+                                draw_vu_bar(r_rect, app.vu_level_r);
+                            }
+                            vu_resp.on_hover_text(t.preview_vu_tip);
+
+                            ui.add_space(6.0);
+                            let snap_resp = icon_button(
+                                ui,
+                                Icon::Camera,
+                                Vec2::new(26.0, 26.0),
+                                14.0,
+                                true,
+                                false,
+                                t.preview_snapshot_tip,
+                            );
+                            right_left_x = snap_resp.rect.left();
+                            if snap_resp.clicked() {
+                                app.stop_playback();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter(t.filter_images, &["png", "jpg", "jpeg"])
+                                    .set_file_name("snapshot.png")
+                                    .save_file()
+                                {
+                                    if let Err(e) = app.export_snapshot_to(path) {
+                                        tracing::warn!("snapshot export failed: {}", e);
+                                    }
+                                }
                             }
                         });
                 }

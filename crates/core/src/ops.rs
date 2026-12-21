@@ -16,6 +16,8 @@ pub enum CoreError {
     ClipNotFound(Uuid),
     #[error("Split position is outside the clip bounds")]
     InvalidSplitPosition,
+    #[error("no previous adjacent or overlapping clip")]
+    NoPreviousClip,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,10 @@ pub fn snap_time(
 
     check(0);
     check(playhead_us);
+
+    for marker in &project.markers {
+        check(marker.time_us);
+    }
 
     for track in &project.tracks {
         for clip in &track.clips {
@@ -82,6 +88,9 @@ pub fn snap_playhead_time(
     };
 
     check(0);
+    for marker in &project.markers {
+        check(marker.time_us);
+    }
     for track in &project.tracks {
         for clip in &track.clips {
             check(clip.timeline_start_us);
@@ -93,6 +102,19 @@ pub fn snap_playhead_time(
         Some(t) => (t, Some(t)),
         None => (candidate_us.max(0), None),
     }
+}
+
+pub fn add_marker(project: &mut Project, time_us: TimeUs, label: impl Into<String>) -> Uuid {
+    let marker = TimelineMarker::new(time_us, label);
+    let id = marker.id;
+    project.markers.push(marker);
+    project.markers.sort_by_key(|m| m.time_us);
+    id
+}
+
+pub fn remove_marker(project: &mut Project, marker_id: Uuid) -> Option<TimelineMarker> {
+    let pos = project.markers.iter().position(|m| m.id == marker_id)?;
+    Some(project.markers.remove(pos))
 }
 
 pub fn add_media_clip_to_track(
@@ -207,6 +229,7 @@ pub fn split_clip_at(
     right.duration_us = right_dur;
     right.fade_in_us = 0;
     right.fade_out_us = original.fade_out_us.min(right_dur);
+    right.transition_in = None;
 
     let left_id = left.id;
     let right_id = right.id;
@@ -506,9 +529,13 @@ pub fn detach_clip_audio(project: &mut Project, clip_id: Uuid) -> Result<Uuid, C
         opacity: 1.0,
         fade_in_us: orig.fade_in_us,
         fade_out_us: orig.fade_out_us,
+        transition_in: None,
         audio_detached: false,
         transform: ClipTransform::default(),
         speed: orig.speed,
+        audio_denoise: orig.audio_denoise,
+        audio_normalize: orig.audio_normalize,
+        color_adjust: ColorAdjust::default(),
     };
     let audio_clip_id = audio_clip.id;
 
@@ -611,6 +638,8 @@ pub fn reattach_clip_audio(
         let target = &mut project.tracks[v_ti].clips[v_ci];
         target.audio_detached = false;
         target.volume = a_clip.volume;
+        target.audio_denoise = a_clip.audio_denoise;
+        target.audio_normalize = a_clip.audio_normalize;
         target.fade_in_us = target.fade_in_us.max(a_clip.fade_in_us).min(target.duration_us);
         target.fade_out_us = target.fade_out_us.max(a_clip.fade_out_us).min(target.duration_us);
     }
@@ -657,6 +686,18 @@ impl Project {
             tracks: Vec::with_capacity(self.tracks.len()),
             range_in_us: None,
             range_out_us: None,
+            custom_canvas: self.custom_canvas,
+            markers: self
+                .markers
+                .iter()
+                .filter(|m| m.time_us >= in_us && m.time_us <= out_us)
+                .map(|m| TimelineMarker {
+                    id: m.id,
+                    time_us: m.time_us - in_us,
+                    label: m.label.clone(),
+                    color: m.color,
+                })
+                .collect(),
         };
 
         for track in &self.tracks {
@@ -682,6 +723,24 @@ impl Project {
                 }
                 c.fade_in_us = c.fade_in_us.saturating_sub(trim_left).min(new_dur);
                 c.fade_out_us = c.fade_out_us.saturating_sub(trim_right).min(new_dur);
+                if trim_left > 0 {
+                    c.transition_in = c.transition_in.and_then(|tr| match tr.kind {
+                        TransitionKind::Crossfade => {
+                            let rem = tr.duration_us.saturating_sub(trim_left).min(new_dur);
+                            (rem > 0).then_some(ClipTransition {
+                                kind: TransitionKind::Crossfade,
+                                duration_us: rem,
+                            })
+                        }
+                        TransitionKind::DipToBlack => {
+                            let half = (tr.duration_us / 2).saturating_sub(trim_left).min(new_dur);
+                            (half > 0).then_some(ClipTransition {
+                                kind: TransitionKind::DipToBlack,
+                                duration_us: half * 2,
+                            })
+                        }
+                    });
+                }
                 new_track.clips.push(c);
             }
             sliced.tracks.push(new_track);
@@ -689,6 +748,281 @@ impl Project {
 
         sliced
     }
+}
+
+/// Returns a single-track project containing only `clip_id` shifted to timeline start `0`,
+/// with `transition_in` cleared, `hidden`/`muted` forced off, and range/markers cleared.
+pub fn project_isolated_clip(project: &Project, clip_id: Uuid) -> Option<Project> {
+    let (track_idx, clip) = project.find_clip(clip_id)?;
+
+    let mut single_track = project.tracks[track_idx].clone();
+    single_track.clips.clear();
+    single_track.hidden = false;
+    single_track.muted = false;
+
+    let mut isolated = clip.clone();
+    isolated.timeline_start_us = 0;
+    isolated.transition_in = None;
+    single_track.clips.push(isolated);
+
+    Some(Project {
+        schema_version: project.schema_version,
+        name: project.name.clone(),
+        width: project.width,
+        height: project.height,
+        fps: project.fps,
+        assets: project.assets.clone(),
+        tracks: vec![single_track],
+        range_in_us: None,
+        range_out_us: None,
+        custom_canvas: project.custom_canvas,
+        markers: Vec::new(),
+    })
+}
+
+pub const ADJACENT_TOLERANCE_US: TimeUs = 50_000;
+
+/// Returns the index in `track.clips` of the immediately preceding adjacent or overlapping clip
+/// for `clip_id` on the same track, if any.
+pub fn find_previous_adjacent_or_overlapping_clip(track: &Track, clip_id: Uuid) -> Option<usize> {
+    let target_idx = track.clips.iter().position(|c| c.id == clip_id)?;
+    let target = &track.clips[target_idx];
+    let mut best: Option<((TimeUs, TimeUs, usize), usize)> = None;
+
+    for (i, cand) in track.clips.iter().enumerate() {
+        if i == target_idx {
+            continue;
+        }
+        let cand_end = cand.timeline_end_us();
+        if cand.timeline_start_us < target.timeline_start_us
+            && cand_end + ADJACENT_TOLERANCE_US >= target.timeline_start_us
+            && cand_end <= target.timeline_end_us() + ADJACENT_TOLERANCE_US
+        {
+            let key = (cand_end, cand.timeline_start_us, i);
+            if best.is_none_or(|(best_key, _)| key > best_key) {
+                best = Some((key, i));
+            }
+        }
+    }
+
+    best.map(|(_, idx)| idx)
+}
+
+pub fn set_clip_transition(
+    project: &mut Project,
+    clip_id: Uuid,
+    transition: Option<ClipTransition>,
+) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_indices(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(
+            project.tracks[track_idx].name.clone(),
+        ));
+    }
+
+    let prev_idx = find_previous_adjacent_or_overlapping_clip(&project.tracks[track_idx], clip_id);
+    let Some(a_idx) = prev_idx else {
+        if transition.is_none() {
+            project.tracks[track_idx].clips[clip_idx].transition_in = None;
+            return Ok(());
+        }
+        return Err(CoreError::NoPreviousClip);
+    };
+
+    let track = &mut project.tracks[track_idx];
+    let old_transition = track.clips[clip_idx].transition_in;
+    let a_end = track.clips[a_idx].timeline_end_us();
+    let a_dur = track.clips[a_idx].duration_us;
+    let b_dur = track.clips[clip_idx].duration_us;
+
+    if matches!(
+        old_transition,
+        Some(ClipTransition {
+            kind: TransitionKind::DipToBlack,
+            ..
+        })
+    ) {
+        track.clips[a_idx].fade_out_us = 0;
+        track.clips[clip_idx].fade_in_us = 0;
+    }
+
+    match transition {
+        None => {
+            if matches!(
+                old_transition,
+                Some(ClipTransition {
+                    kind: TransitionKind::Crossfade,
+                    ..
+                })
+            ) || track.clips[clip_idx].timeline_start_us < a_end
+            {
+                track.clips[clip_idx].timeline_start_us = a_end;
+            }
+            track.clips[clip_idx].transition_in = None;
+        }
+        Some(ClipTransition {
+            kind: TransitionKind::Crossfade,
+            duration_us,
+        }) => {
+            let max_overlap = (a_dur.min(b_dur) / 2).max(0);
+            let desired = duration_us.max(0).min(max_overlap);
+            if desired <= 0 {
+                track.clips[clip_idx].timeline_start_us = a_end;
+                track.clips[clip_idx].transition_in = None;
+            } else {
+                let new_start = (a_end - desired).max(0);
+                let actual_overlap = (a_end - new_start).max(0);
+                track.clips[a_idx].fade_out_us = 0;
+                track.clips[clip_idx].timeline_start_us = new_start;
+                track.clips[clip_idx].transition_in = if actual_overlap > 0 {
+                    Some(ClipTransition {
+                        kind: TransitionKind::Crossfade,
+                        duration_us: actual_overlap,
+                    })
+                } else {
+                    None
+                };
+            }
+        }
+        Some(ClipTransition {
+            kind: TransitionKind::DipToBlack,
+            duration_us,
+        }) => {
+            track.clips[clip_idx].timeline_start_us = a_end;
+            let max_dip = a_dur.min(b_dur).max(0);
+            let clamped = duration_us.max(0).min(max_dip);
+            let half = clamped / 2;
+            if half <= 0 {
+                track.clips[a_idx].fade_out_us = 0;
+                track.clips[clip_idx].fade_in_us = 0;
+                track.clips[clip_idx].transition_in = None;
+            } else {
+                track.clips[a_idx].fade_out_us = half;
+                track.clips[clip_idx].fade_in_us = half;
+                track.clips[clip_idx].transition_in = Some(ClipTransition {
+                    kind: TransitionKind::DipToBlack,
+                    duration_us: half * 2,
+                });
+            }
+        }
+    }
+
+    track.clips.sort_by_key(|c| c.timeline_start_us);
+    Ok(())
+}
+
+pub const DIP_CONTIGUOUS_TOLERANCE_US: TimeUs = 10_000; // 10ms
+
+/// Synchronizes transitions for clips on a Video or Audio track.
+/// - Clip 0 always has `transition_in = None`.
+/// - If `curr` partially overlaps `prev` (`prev.start < curr.start < prev.end < curr.end`):
+///   - When `auto_create_crossfade` is `true`, sets `curr.transition_in = Some(Crossfade { duration_us: overlap })`
+///     (clearing old `DipToBlack` fades on `prev`/`curr` if switching from `DipToBlack`).
+///   - When `auto_create_crossfade` is `false`, updates an existing `Crossfade` duration to `overlap`,
+///     clears `DipToBlack` (and its fades), and leaves `None` untouched.
+/// - Otherwise clears `Crossfade` to `None`, and clears `DipToBlack` if the gap/mismatch exceeds
+///   `DIP_CONTIGUOUS_TOLERANCE_US`.
+pub fn sync_track_transitions(track: &mut Track, auto_create_crossfade: bool) {
+    if !matches!(track.kind, TrackKind::Video | TrackKind::Audio) {
+        return;
+    }
+    track.clips.sort_by_key(|c| c.timeline_start_us);
+    if track.clips.is_empty() {
+        return;
+    }
+    track.clips[0].transition_in = None;
+
+    for i in 1..track.clips.len() {
+        let prev_start = track.clips[i - 1].timeline_start_us;
+        let prev_end = track.clips[i - 1].timeline_end_us();
+        let curr_start = track.clips[i].timeline_start_us;
+        let curr_end = track.clips[i].timeline_end_us();
+
+        if prev_start < curr_start && curr_start < prev_end && curr_end > prev_end {
+            let overlap = prev_end - curr_start;
+            if auto_create_crossfade {
+                if matches!(
+                    track.clips[i].transition_in,
+                    Some(ClipTransition {
+                        kind: TransitionKind::DipToBlack,
+                        ..
+                    })
+                ) {
+                    track.clips[i - 1].fade_out_us = 0;
+                    track.clips[i].fade_in_us = 0;
+                }
+                track.clips[i].transition_in = Some(ClipTransition {
+                    kind: TransitionKind::Crossfade,
+                    duration_us: overlap,
+                });
+            } else {
+                match track.clips[i].transition_in {
+                    Some(ClipTransition {
+                        kind: TransitionKind::Crossfade,
+                        ..
+                    }) => {
+                        track.clips[i].transition_in = Some(ClipTransition {
+                            kind: TransitionKind::Crossfade,
+                            duration_us: overlap,
+                        });
+                    }
+                    Some(ClipTransition {
+                        kind: TransitionKind::DipToBlack,
+                        ..
+                    }) => {
+                        track.clips[i - 1].fade_out_us = 0;
+                        track.clips[i].fade_in_us = 0;
+                        track.clips[i].transition_in = None;
+                    }
+                    None => {}
+                }
+            }
+        } else {
+            match track.clips[i].transition_in {
+                Some(ClipTransition {
+                    kind: TransitionKind::Crossfade,
+                    ..
+                }) => {
+                    track.clips[i].transition_in = None;
+                }
+                Some(ClipTransition {
+                    kind: TransitionKind::DipToBlack,
+                    ..
+                }) => {
+                    if (curr_start - prev_end).abs() > DIP_CONTIGUOUS_TOLERANCE_US {
+                        track.clips[i].transition_in = None;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Synchronizes automatic Crossfade transitions for partially overlapping clips
+/// on a Video or Audio track (Sony VEGAS Pro style).
+pub fn sync_track_auto_crossfades(track: &mut Track) {
+    sync_track_transitions(track, true);
+}
+
+/// Convenience wrapper that runs `sync_track_transitions` on `track_idx` if it exists
+/// and is not locked.
+pub fn sync_transitions_on_track(
+    project: &mut Project,
+    track_idx: usize,
+    auto_create_crossfade: bool,
+) {
+    if let Some(track) = project.tracks.get_mut(track_idx) {
+        if !track.locked {
+            sync_track_transitions(track, auto_create_crossfade);
+        }
+    }
+}
+
+/// Convenience wrapper that runs `sync_track_auto_crossfades` on `track_idx` if it exists
+/// and is not locked.
+pub fn sync_auto_crossfades_on_track(project: &mut Project, track_idx: usize) {
+    sync_transitions_on_track(project, track_idx, true);
 }
 
 /// Returns active visual clips (Video & Text) ordered bottom-to-top for compositing
@@ -700,16 +1034,20 @@ pub fn active_visual_clips_at(project: &Project, time_us: TimeUs) -> Vec<ActiveV
         if track.hidden || track.kind == TrackKind::Audio {
             continue;
         }
-        for clip in &track.clips {
-            if clip.contains_time(time_us) {
-                let eff = clip.effective_opacity_at(time_us);
-                result.push(ActiveVisualClip {
-                    track_index: ti,
-                    track_kind: track.kind,
-                    clip: clip.clone(),
-                    effective_opacity: eff,
-                });
-            }
+        let mut active: Vec<&Clip> = track
+            .clips
+            .iter()
+            .filter(|clip| clip.contains_time(time_us))
+            .collect();
+        active.sort_by_key(|clip| clip.timeline_start_us);
+        for clip in active {
+            let eff = clip.effective_opacity_at(time_us);
+            result.push(ActiveVisualClip {
+                track_index: ti,
+                track_kind: track.kind,
+                clip: clip.clone(),
+                effective_opacity: eff,
+            });
         }
     }
     result
@@ -1167,5 +1505,467 @@ mod tests {
             project.find_clip(c2).unwrap().1.timeline_start_us,
             secs_to_us(4.0)
         );
+    }
+
+    #[test]
+    fn test_snap_to_markers() {
+        let mut project = Project::new_default("MarkerSnap");
+        let m1 = add_marker(&mut project, secs_to_us(5.0), "M1");
+        let m2 = add_marker(&mut project, secs_to_us(2.0), "M2");
+
+        // Sorted by time_us
+        assert_eq!(project.markers[0].id, m2);
+        assert_eq!(project.markers[1].id, m1);
+
+        let (snapped_clip, guide_clip) =
+            snap_time(&project, secs_to_us(4.92), None, 0, secs_to_us(0.15));
+        assert_eq!(snapped_clip, secs_to_us(5.0));
+        assert_eq!(guide_clip, Some(secs_to_us(5.0)));
+
+        let (snapped_ph, guide_ph) =
+            snap_playhead_time(&project, secs_to_us(2.08), secs_to_us(0.15));
+        assert_eq!(snapped_ph, secs_to_us(2.0));
+        assert_eq!(guide_ph, Some(secs_to_us(2.0)));
+
+        let removed = remove_marker(&mut project, m2);
+        assert!(removed.is_some());
+        assert_eq!(project.markers.len(), 1);
+        let (no_snap, no_guide) =
+            snap_playhead_time(&project, secs_to_us(2.08), secs_to_us(0.15));
+        assert_eq!(no_snap, secs_to_us(2.08));
+        assert_eq!(no_guide, None);
+    }
+
+    #[test]
+    fn test_set_clip_transition_crossfade_overlap_and_remove() {
+        let mut project = Project::new_default("CrossfadeTest");
+        let a1 = sample_asset("clipA", 4.0);
+        let a2 = sample_asset("clipB", 4.0);
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c_a = add_media_clip_to_track(&mut project, v1, a1_id, 0).unwrap();
+        let c_b = add_media_clip_to_track(&mut project, v1, a2_id, secs_to_us(4.0)).unwrap();
+
+        // First clip has no previous clip
+        assert!(matches!(
+            set_clip_transition(
+                &mut project,
+                c_a,
+                Some(ClipTransition {
+                    kind: TransitionKind::Crossfade,
+                    duration_us: secs_to_us(1.0),
+                }),
+            ),
+            Err(CoreError::NoPreviousClip)
+        ));
+
+        // Locked track returns TrackLocked
+        project.tracks[v1].locked = true;
+        assert!(matches!(
+            set_clip_transition(
+                &mut project,
+                c_b,
+                Some(ClipTransition {
+                    kind: TransitionKind::Crossfade,
+                    duration_us: secs_to_us(1.0),
+                }),
+            ),
+            Err(CoreError::TrackLocked(_))
+        ));
+        project.tracks[v1].locked = false;
+
+        // Crossfade 1.0s overlaps B back to 3.0s
+        set_clip_transition(
+            &mut project,
+            c_b,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(1.0),
+            }),
+        )
+        .unwrap();
+        let clip_a = project.find_clip(c_a).unwrap().1;
+        let clip_b = project.find_clip(c_b).unwrap().1;
+        assert_eq!(clip_a.fade_out_us, 0);
+        assert_eq!(clip_b.timeline_start_us, secs_to_us(3.0));
+        assert_eq!(
+            clip_b.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(1.0),
+            })
+        );
+
+        let active = active_visual_clips_at(&project, secs_to_us(3.5));
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].clip.id, c_a);
+        assert!((active[0].effective_opacity - 1.0).abs() < 0.001);
+        assert_eq!(active[1].clip.id, c_b);
+        assert!((active[1].effective_opacity - 0.5).abs() < 0.001);
+
+        // Crossfade 5.0s clamps to min(4s, 4s) / 2 = 2.0s -> B starts at 2.0s
+        set_clip_transition(
+            &mut project,
+            c_b,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(5.0),
+            }),
+        )
+        .unwrap();
+        let clip_b = project.find_clip(c_b).unwrap().1;
+        assert_eq!(clip_b.timeline_start_us, secs_to_us(2.0));
+        assert_eq!(
+            clip_b.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(2.0),
+            })
+        );
+
+        // Remove restores B to 4.0s and clears transition_in
+        set_clip_transition(&mut project, c_b, None).unwrap();
+        let clip_b = project.find_clip(c_b).unwrap().1;
+        assert_eq!(clip_b.timeline_start_us, secs_to_us(4.0));
+        assert_eq!(clip_b.transition_in, None);
+    }
+
+    #[test]
+    fn test_set_clip_transition_dip_to_black() {
+        let mut project = Project::new_default("DipTest");
+        let a1 = sample_asset("clipA", 4.0);
+        let a2 = sample_asset("clipB", 4.0);
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c_a = add_media_clip_to_track(&mut project, v1, a1_id, 0).unwrap();
+        let c_b = add_media_clip_to_track(&mut project, v1, a2_id, secs_to_us(4.0)).unwrap();
+
+        // Start with a Crossfade 1.0s
+        set_clip_transition(
+            &mut project,
+            c_b,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(1.0),
+            }),
+        )
+        .unwrap();
+        assert_eq!(project.find_clip(c_b).unwrap().1.timeline_start_us, secs_to_us(3.0));
+
+        // Switch to DipToBlack 1.0s -> restores B to 4.0s and sets 0.5s fade_out/fade_in
+        set_clip_transition(
+            &mut project,
+            c_b,
+            Some(ClipTransition {
+                kind: TransitionKind::DipToBlack,
+                duration_us: secs_to_us(1.0),
+            }),
+        )
+        .unwrap();
+        let clip_a = project.find_clip(c_a).unwrap().1;
+        let clip_b = project.find_clip(c_b).unwrap().1;
+        assert_eq!(clip_b.timeline_start_us, secs_to_us(4.0));
+        assert_eq!(clip_a.fade_out_us, secs_to_us(0.5));
+        assert_eq!(clip_b.fade_in_us, secs_to_us(0.5));
+        assert_eq!(
+            clip_b.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::DipToBlack,
+                duration_us: secs_to_us(1.0),
+            })
+        );
+
+        // Remove clears both fades to 0 and transition_in to None
+        set_clip_transition(&mut project, c_b, None).unwrap();
+        let clip_a = project.find_clip(c_a).unwrap().1;
+        let clip_b = project.find_clip(c_b).unwrap().1;
+        assert_eq!(clip_a.fade_out_us, 0);
+        assert_eq!(clip_b.fade_in_us, 0);
+        assert_eq!(clip_b.transition_in, None);
+    }
+
+    #[test]
+    fn test_sync_track_auto_crossfades() {
+        let mut project = Project::new_default("AutoCrossfadeTest");
+        // Asset A has 6s source so trim_clip_right can extend past 4s
+        let a1 = sample_asset("clipA", 6.0);
+        let a2 = sample_asset("clipB", 4.0);
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c_a = add_media_clip_to_track(&mut project, v1, a1_id, 0).unwrap();
+        project.find_clip_mut(c_a).unwrap().1.duration_us = secs_to_us(4.0);
+        let c_b = add_media_clip_to_track(&mut project, v1, a2_id, secs_to_us(4.0)).unwrap();
+
+        // Move B to 3.2s -> Crossfade(800_000), A.transition_in == None
+        move_clip(&mut project, c_b, v1, secs_to_us(3.2)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(project.find_clip(c_a).unwrap().1.transition_in, None);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: 800_000,
+            })
+        );
+
+        // Move B deeper to 2.5s -> duration_us == 1_500_000
+        move_clip(&mut project, c_b, v1, secs_to_us(2.5)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: 1_500_000,
+            })
+        );
+
+        // Move B outward to 3.7s -> duration_us == 300_000
+        move_clip(&mut project, c_b, v1, secs_to_us(3.7)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: 300_000,
+            })
+        );
+
+        // Separate B to 4.5s -> transition_in cleared to None
+        move_clip(&mut project, c_b, v1, secs_to_us(4.5)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(project.find_clip(c_b).unwrap().1.transition_in, None);
+
+        // Restore adjacency (B at 4.0s), set DipToBlack(1.0s), sync -> preserved
+        move_clip(&mut project, c_b, v1, secs_to_us(4.0)).unwrap();
+        set_clip_transition(
+            &mut project,
+            c_b,
+            Some(ClipTransition {
+                kind: TransitionKind::DipToBlack,
+                duration_us: secs_to_us(1.0),
+            }),
+        )
+        .unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::DipToBlack,
+                duration_us: 1_000_000,
+            })
+        );
+
+        // Move B to 4.05s (gap 50ms > 10ms) + sync -> DipToBlack cleared to None
+        move_clip(&mut project, c_b, v1, secs_to_us(4.05)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(project.find_clip(c_b).unwrap().1.transition_in, None);
+
+        // trim_clip_right on A into B + sync creates exact Crossfade
+        trim_clip_right(&mut project, c_a, secs_to_us(4.55)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: 500_000,
+            })
+        );
+
+        // trim_clip_left on B back out clears Crossfade
+        trim_clip_left(&mut project, c_b, secs_to_us(4.6)).unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[v1]);
+        assert_eq!(project.find_clip(c_b).unwrap().1.transition_in, None);
+
+        // TrackKind::Text is unaffected by sync_track_auto_crossfades
+        let t1 = project.first_track_index(TrackKind::Text).unwrap();
+        let tc1 = add_text_clip_to_track(
+            &mut project,
+            t1,
+            "T1",
+            TextStyle::title_center("One"),
+            0,
+            secs_to_us(4.0),
+        )
+        .unwrap();
+        let tc2 = add_text_clip_to_track(
+            &mut project,
+            t1,
+            "T2",
+            TextStyle::title_center("Two"),
+            secs_to_us(2.0),
+            secs_to_us(4.0),
+        )
+        .unwrap();
+        sync_track_auto_crossfades(&mut project.tracks[t1]);
+        assert_eq!(project.find_clip(tc1).unwrap().1.transition_in, None);
+        assert_eq!(project.find_clip(tc2).unwrap().1.transition_in, None);
+    }
+
+    #[test]
+    fn test_sync_track_transitions_prunes_when_auto_crossfade_off() {
+        let mut project = Project::new_default("AutoCrossfadeOffTest");
+        let a1 = sample_asset("clipA", 4.0);
+        let a2 = sample_asset("clipB", 4.0);
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let _c_a = add_media_clip_to_track(&mut project, v1, a1_id, 0).unwrap();
+        let c_b = add_media_clip_to_track(&mut project, v1, a2_id, secs_to_us(4.0)).unwrap();
+
+        // Overlap B onto A (3.0s) with auto_create_crossfade = true -> Crossfade(1_000_000)
+        move_clip(&mut project, c_b, v1, secs_to_us(3.0)).unwrap();
+        sync_track_transitions(&mut project.tracks[v1], true);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: 1_000_000,
+            })
+        );
+
+        // Shrink overlap (3.6s) with auto_create_crossfade = false -> Crossfade(400_000)
+        move_clip(&mut project, c_b, v1, secs_to_us(3.6)).unwrap();
+        sync_track_transitions(&mut project.tracks[v1], false);
+        assert_eq!(
+            project.find_clip(c_b).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: 400_000,
+            })
+        );
+
+        // Separate B (4.5s) with auto_create_crossfade = false -> None
+        move_clip(&mut project, c_b, v1, secs_to_us(4.5)).unwrap();
+        sync_track_transitions(&mut project.tracks[v1], false);
+        assert_eq!(project.find_clip(c_b).unwrap().1.transition_in, None);
+
+        // Re-overlap B (3.0s) with auto_create_crossfade = false -> stays None
+        move_clip(&mut project, c_b, v1, secs_to_us(3.0)).unwrap();
+        sync_track_transitions(&mut project.tracks[v1], false);
+        assert_eq!(project.find_clip(c_b).unwrap().1.transition_in, None);
+    }
+
+    #[test]
+    fn test_project_isolated_clip() {
+        let mut project = Project::new_default("IsolatedClipTest");
+        project.custom_canvas = true;
+        project.range_in_us = Some(secs_to_us(1.0));
+        project.range_out_us = Some(secs_to_us(7.0));
+        add_marker(&mut project, secs_to_us(2.0), "Intro");
+
+        let asset_a = sample_asset("clipA", 5.0);
+        let asset_b = sample_asset("clipB", 8.0);
+        let a_id_asset = asset_a.id;
+        let b_id_asset = asset_b.id;
+        project.assets.push(asset_a);
+        project.assets.push(asset_b);
+
+        let t1 = project.first_track_index(TrackKind::Text).unwrap();
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+
+        let _text_id = add_text_clip_to_track(
+            &mut project,
+            t1,
+            "Title",
+            TextStyle::title_center("Hello"),
+            secs_to_us(0.5),
+            secs_to_us(2.0),
+        )
+        .unwrap();
+        let _a_id = add_media_clip_to_track(&mut project, v1, a_id_asset, 0).unwrap();
+        let b_id = add_media_clip_to_track(&mut project, v1, b_id_asset, secs_to_us(4.0)).unwrap();
+
+        let custom_transform = ClipTransform {
+            scale: 1.5,
+            pos_x: -0.2,
+            pos_y: 0.15,
+            rotation_deg: 12.5,
+            flip_h: true,
+            flip_v: false,
+            ..ClipTransform::default()
+        };
+        let custom_color = ColorAdjust {
+            brightness: 0.12,
+            contrast: 1.3,
+            saturation: 0.85,
+        };
+
+        let b_expected = {
+            let b = project.find_clip_mut(b_id).unwrap().1;
+            b.timeline_start_us = secs_to_us(4.0);
+            b.source_in_us = secs_to_us(1.25);
+            b.duration_us = secs_to_us(3.5);
+            b.speed = 1.5;
+            b.transform = custom_transform;
+            b.color_adjust = custom_color;
+            b.volume = 0.65;
+            b.opacity = 0.8;
+            b.fade_in_us = secs_to_us(0.4);
+            b.fade_out_us = secs_to_us(0.6);
+            b.audio_detached = true;
+            b.audio_denoise = true;
+            b.audio_normalize = true;
+            b.transition_in = Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(0.5),
+            });
+            b.clone()
+        };
+
+        project.tracks[v1].hidden = true;
+        project.tracks[v1].muted = true;
+
+        let p = project_isolated_clip(&project, b_id).expect("clip B must isolate");
+        assert_eq!(p.schema_version, project.schema_version);
+        assert_eq!(p.name, project.name);
+        assert_eq!(p.width, project.width);
+        assert_eq!(p.height, project.height);
+        assert_eq!(p.fps, project.fps);
+        assert_eq!(p.custom_canvas, project.custom_canvas);
+        assert_eq!(p.assets, project.assets);
+        assert!(p.markers.is_empty());
+        assert!(p.range_in_us.is_none());
+        assert!(p.range_out_us.is_none());
+        assert_eq!(p.tracks.len(), 1);
+        assert!(!p.tracks[0].hidden);
+        assert!(!p.tracks[0].muted);
+        assert_eq!(p.tracks[0].clips.len(), 1);
+        assert_eq!(p.total_duration_us(), b_expected.duration_us);
+
+        let isolated = &p.tracks[0].clips[0];
+        assert_eq!(isolated.id, b_expected.id);
+        assert_eq!(isolated.label, b_expected.label);
+        assert_eq!(isolated.content, b_expected.content);
+        assert_eq!(isolated.timeline_start_us, 0);
+        assert_eq!(isolated.transition_in, None);
+        assert_eq!(isolated.source_in_us, b_expected.source_in_us);
+        assert_eq!(isolated.duration_us, b_expected.duration_us);
+        assert_eq!(isolated.speed, b_expected.speed);
+        assert_eq!(isolated.transform, b_expected.transform);
+        assert_eq!(isolated.color_adjust, b_expected.color_adjust);
+        assert_eq!(isolated.volume, b_expected.volume);
+        assert_eq!(isolated.opacity, b_expected.opacity);
+        assert_eq!(isolated.fade_in_us, b_expected.fade_in_us);
+        assert_eq!(isolated.fade_out_us, b_expected.fade_out_us);
+        assert_eq!(isolated.audio_detached, b_expected.audio_detached);
+        assert_eq!(isolated.audio_denoise, b_expected.audio_denoise);
+        assert_eq!(isolated.audio_normalize, b_expected.audio_normalize);
+
+        assert!(project_isolated_clip(&project, Uuid::new_v4()).is_none());
     }
 }

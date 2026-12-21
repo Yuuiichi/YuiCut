@@ -58,16 +58,66 @@ pub(super) fn draw_track_clips(
                         clip.label.clone()
                     };
 
-                    lane_painter.rect_filled(clip_rect, CornerRadius::same(4), fill);
+                    let incoming_xfade_end_us: Option<TimeUs> = clip
+                        .transition_in
+                        .filter(|t| t.kind == yuicut_core::TransitionKind::Crossfade)
+                        .and_then(|_| {
+                            yuicut_core::find_previous_adjacent_or_overlapping_clip(track, clip.id)
+                        })
+                        .and_then(|pi| {
+                            let ov_end = track.clips[pi]
+                                .timeline_end_us()
+                                .min(clip.timeline_end_us());
+                            (ov_end > clip.timeline_start_us).then_some(ov_end)
+                        });
+                    let has_outgoing_xfade = track.clips.iter().any(|other| {
+                        other.id != clip.id
+                            && other
+                                .transition_in
+                                .is_some_and(|t| t.kind == yuicut_core::TransitionKind::Crossfade)
+                            && yuicut_core::find_previous_adjacent_or_overlapping_clip(
+                                track, other.id,
+                            )
+                            .is_some_and(|pi| track.clips[pi].id == clip.id)
+                            && clip.timeline_end_us() > other.timeline_start_us
+                    });
+                    let has_incoming_xfade = incoming_xfade_end_us.is_some();
+                    let body_rect = if let Some(ov_end) = incoming_xfade_end_us {
+                        let ov_x1 = time_to_x(ov_end).clamp(clip_rect.left(), clip_rect.right());
+                        Rect::from_min_max(Pos2::new(ov_x1, clip_rect.top()), clip_rect.max)
+                    } else {
+                        clip_rect
+                    };
+                    let body_rounding = CornerRadius {
+                        nw: if has_incoming_xfade { 0 } else { 4 },
+                        sw: if has_incoming_xfade { 0 } else { 4 },
+                        ne: if has_outgoing_xfade { 0 } else { 4 },
+                        se: if has_outgoing_xfade { 0 } else { 4 },
+                    };
+                    let header_rounding = CornerRadius {
+                        nw: if has_incoming_xfade { 0 } else { 4 },
+                        ne: if has_outgoing_xfade { 0 } else { 4 },
+                        sw: 0,
+                        se: 0,
+                    };
 
-                    let wave_rect_opt =
-                        clip_audio_wave_rect(clip_rect, track.kind, has_audio, track.collapsed);
+                    if body_rect.width() > 0.5 {
+                        lane_painter.rect_filled(body_rect, body_rounding, fill);
+                    }
 
-                    if track.collapsed || clip_rect.height() < 44.0 {
-                        if clip_rect.width() > 30.0 {
+                    let wave_rect_opt = if body_rect.width() > 0.5 {
+                        clip_audio_wave_rect(body_rect, track.kind, has_audio, track.collapsed)
+                    } else {
+                        None
+                    };
+
+                    if body_rect.width() <= 0.5 {
+                        // Entire clip is inside an incoming crossfade zone; Pass 2 renders it.
+                    } else if track.collapsed || body_rect.height() < 44.0 {
+                        if body_rect.width() > 30.0 {
                             let text_clip_painter =
-                                lane_painter.with_clip_rect(clip_rect.shrink(3.0));
-                            let mut text_x = clip_rect.left() + 6.0;
+                                lane_painter.with_clip_rect(body_rect.shrink(3.0));
+                            let mut text_x = body_rect.left() + 6.0;
                             let clip_icon = match track.kind {
                                 TrackKind::Video => Some(Icon::Film),
                                 TrackKind::Audio => Some(Icon::Music),
@@ -75,14 +125,14 @@ pub(super) fn draw_track_clips(
                             };
                             if let Some(ic) = clip_icon {
                                 let ir = Rect::from_center_size(
-                                    Pos2::new(text_x + 5.5, clip_rect.center().y),
+                                    Pos2::new(text_x + 5.5, body_rect.center().y),
                                     Vec2::splat(11.0),
                                 );
                                 paint_icon(&text_clip_painter, ir, ic, Color32::WHITE);
                                 text_x += 15.0;
                             }
                             text_clip_painter.text(
-                                Pos2::new(text_x, clip_rect.center().y),
+                                Pos2::new(text_x, body_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 &display_label,
                                 FontId::proportional(11.0),
@@ -90,23 +140,14 @@ pub(super) fn draw_track_clips(
                             );
                         }
                     } else if track.kind == TrackKind::Video {
-                        let header_h = 18.0_f32.min(clip_rect.height());
+                        let header_h = 18.0_f32.min(body_rect.height());
                         let header_bar = Rect::from_min_max(
-                            clip_rect.left_top(),
-                            Pos2::new(clip_rect.right(), clip_rect.top() + header_h),
+                            body_rect.left_top(),
+                            Pos2::new(body_rect.right(), body_rect.top() + header_h),
                         );
-                        lane_painter.rect_filled(
-                            header_bar,
-                            CornerRadius {
-                                nw: 4,
-                                ne: 4,
-                                sw: 0,
-                                se: 0,
-                            },
-                            fill,
-                        );
+                        lane_painter.rect_filled(header_bar, header_rounding, fill);
 
-                        if clip_rect.width() > 30.0 {
+                        if body_rect.width() > 30.0 {
                             let title_painter = lane_painter.with_clip_rect(header_bar.shrink(3.0));
                             let ir = Rect::from_center_size(
                                 Pos2::new(header_bar.left() + 10.0, header_bar.center().y),
@@ -125,12 +166,12 @@ pub(super) fn draw_track_clips(
                         // Filmstrip band
                         let strip_bottom = wave_rect_opt
                             .map(|w| w.top())
-                            .unwrap_or(clip_rect.bottom());
+                            .unwrap_or(body_rect.bottom());
                         let strip_top = header_bar.bottom();
                         if strip_bottom - strip_top >= 12.0 {
                             let video_band = Rect::from_min_max(
-                                Pos2::new(clip_rect.left(), strip_top),
-                                Pos2::new(clip_rect.right(), strip_bottom),
+                                Pos2::new(body_rect.left(), strip_top),
+                                Pos2::new(body_rect.right(), strip_bottom),
                             );
                             lane_painter.rect_filled(
                                 video_band,
@@ -220,13 +261,13 @@ pub(super) fn draw_track_clips(
                         // Audio or Text header label
                         let label_rect = if track.kind == TrackKind::Audio {
                             Rect::from_min_max(
-                                clip_rect.left_top(),
-                                Pos2::new(clip_rect.right(), clip_rect.top() + 16.0),
+                                body_rect.left_top(),
+                                Pos2::new(body_rect.right(), body_rect.top() + 16.0),
                             )
                         } else {
-                            clip_rect
+                            body_rect
                         };
-                        if clip_rect.width() > 30.0 {
+                        if body_rect.width() > 30.0 {
                             let text_clip_painter =
                                 lane_painter.with_clip_rect(label_rect.shrink(3.0));
                             let icon = if track.kind == TrackKind::Audio {
@@ -450,6 +491,8 @@ pub(super) fn draw_track_clips(
 
                     // VEGAS Pro default fade overlays: Fast Log (quarter-sine) for Audio, Smooth Cubic for Video/Text
                     let fade_band = clip_fade_band_rect(clip_rect, track.kind, track.collapsed);
+                    let body_fade_band =
+                        clip_fade_band_rect(body_rect, track.kind, track.collapsed);
                     let fade_curve = if track.kind == TrackKind::Audio {
                         Clip::vegas_audio_fade_curve
                     } else {
@@ -461,20 +504,20 @@ pub(super) fn draw_track_clips(
                         1.6_f32,
                         Color32::from_rgba_unmultiplied(235, 240, 246, 215),
                     );
-                    if clip.fade_in_us > 0 {
+                    if !has_incoming_xfade && clip.fade_in_us > 0 {
                         let fi_w = (clip.fade_in_us.clamp(0, clip.duration_us) as f32 * px_per_us)
-                            .min(fade_band.width());
+                            .min(body_fade_band.width());
                         let mut curve_pts = Vec::with_capacity(FADE_STEPS + 1);
                         for i in 0..=FADE_STEPS {
                             let t = i as f32 / FADE_STEPS as f32;
-                            let x = fade_band.left() + fi_w * t;
-                            let y = fade_band.bottom() - fade_band.height() * fade_curve(t);
+                            let x = body_fade_band.left() + fi_w * t;
+                            let y = body_fade_band.bottom() - body_fade_band.height() * fade_curve(t);
                             curve_pts.push(Pos2::new(x, y));
                         }
                         for w in curve_pts.windows(2) {
                             let quad = vec![
-                                Pos2::new(w[0].x, fade_band.top()),
-                                Pos2::new(w[1].x, fade_band.top()),
+                                Pos2::new(w[0].x, body_fade_band.top()),
+                                Pos2::new(w[1].x, body_fade_band.top()),
                                 w[1],
                                 w[0],
                             ];
@@ -483,20 +526,21 @@ pub(super) fn draw_track_clips(
                         lane_painter.add(Shape::line(curve_pts, fade_stroke));
                     }
 
-                    if clip.fade_out_us > 0 {
+                    if body_rect.width() > 0.5 && clip.fade_out_us > 0 {
                         let fo_w = (clip.fade_out_us.clamp(0, clip.duration_us) as f32 * px_per_us)
-                            .min(fade_band.width());
+                            .min(body_fade_band.width());
                         let mut curve_pts = Vec::with_capacity(FADE_STEPS + 1);
                         for i in 0..=FADE_STEPS {
                             let t = i as f32 / FADE_STEPS as f32;
-                            let x = fade_band.right() - fo_w * (1.0 - t);
-                            let y = fade_band.bottom() - fade_band.height() * fade_curve(1.0 - t);
+                            let x = body_fade_band.right() - fo_w * (1.0 - t);
+                            let y = body_fade_band.bottom()
+                                - body_fade_band.height() * fade_curve(1.0 - t);
                             curve_pts.push(Pos2::new(x, y));
                         }
                         for w in curve_pts.windows(2) {
                             let quad = vec![
-                                Pos2::new(w[0].x, fade_band.top()),
-                                Pos2::new(w[1].x, fade_band.top()),
+                                Pos2::new(w[0].x, body_fade_band.top()),
+                                Pos2::new(w[1].x, body_fade_band.top()),
                                 w[1],
                                 w[0],
                             ];
@@ -516,16 +560,41 @@ pub(super) fn draw_track_clips(
                     } else {
                         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40))
                     };
-                    lane_painter.rect_stroke(
-                        clip_rect,
-                        CornerRadius::same(4),
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
+                    if has_incoming_xfade || has_outgoing_xfade {
+                        if body_rect.width() > 0.5 {
+                            lane_painter.line_segment(
+                                [body_rect.left_top(), body_rect.right_top()],
+                                stroke,
+                            );
+                            lane_painter.line_segment(
+                                [body_rect.left_bottom(), body_rect.right_bottom()],
+                                stroke,
+                            );
+                            if !has_incoming_xfade {
+                                lane_painter.line_segment(
+                                    [body_rect.left_top(), body_rect.left_bottom()],
+                                    stroke,
+                                );
+                            }
+                            if !has_outgoing_xfade {
+                                lane_painter.line_segment(
+                                    [body_rect.right_top(), body_rect.right_bottom()],
+                                    stroke,
+                                );
+                            }
+                        }
+                    } else {
+                        lane_painter.rect_stroke(
+                            clip_rect,
+                            CornerRadius::same(4),
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     // Speed badge pill when speed != 1.0
                     let clip_speed = clip.effective_speed();
-                    if (clip_speed - 1.0).abs() > 0.01 && clip_rect.width() > 38.0 {
+                    if (clip_speed - 1.0).abs() > 0.01 && body_rect.width() > 38.0 {
                         let spd_label = if (clip_speed - clip_speed.round()).abs() < 0.01 {
                             format!("{:.0}x", clip_speed.round())
                         } else {
@@ -586,25 +655,29 @@ pub(super) fn draw_track_clips(
                             || active_fade_in
                             || active_fade_out)
                     {
-                        let fi_rect = fade_in_handle_rect(fade_band, clip.fade_in_us, px_per_us);
-                        let fi_hovered = hover_pos.is_some_and(|hp| fi_rect.expand(3.0).contains(hp));
-                        let fi_poly = vec![
-                            Pos2::new(fi_rect.left(), fi_rect.top()),
-                            Pos2::new(fi_rect.right(), fi_rect.top() + 4.0),
-                            Pos2::new(fi_rect.right(), fi_rect.bottom()),
-                            Pos2::new(fi_rect.left(), fi_rect.bottom()),
-                        ];
-                        let (fi_fill, fi_stroke) = if active_fade_in || fi_hovered {
-                            (Color32::WHITE, Stroke::new(1.2_f32, ACCENT_PURPLE))
-                        } else if clip.fade_in_us > 0 {
-                            (ACCENT_PURPLE_LIGHT, Stroke::new(1.0_f32, Color32::WHITE))
-                        } else {
-                            (
-                                Color32::from_rgba_unmultiplied(235, 240, 246, 185),
-                                Stroke::new(1.0_f32, Color32::WHITE),
-                            )
-                        };
-                        lane_painter.add(Shape::convex_polygon(fi_poly, fi_fill, fi_stroke));
+                        if !has_incoming_xfade {
+                            let fi_rect =
+                                fade_in_handle_rect(fade_band, clip.fade_in_us, px_per_us);
+                            let fi_hovered =
+                                hover_pos.is_some_and(|hp| fi_rect.expand(3.0).contains(hp));
+                            let fi_poly = vec![
+                                Pos2::new(fi_rect.left(), fi_rect.top()),
+                                Pos2::new(fi_rect.right(), fi_rect.top() + 4.0),
+                                Pos2::new(fi_rect.right(), fi_rect.bottom()),
+                                Pos2::new(fi_rect.left(), fi_rect.bottom()),
+                            ];
+                            let (fi_fill, fi_stroke) = if active_fade_in || fi_hovered {
+                                (Color32::WHITE, Stroke::new(1.2_f32, ACCENT_PURPLE))
+                            } else if clip.fade_in_us > 0 {
+                                (ACCENT_PURPLE_LIGHT, Stroke::new(1.0_f32, Color32::WHITE))
+                            } else {
+                                (
+                                    Color32::from_rgba_unmultiplied(235, 240, 246, 185),
+                                    Stroke::new(1.0_f32, Color32::WHITE),
+                                )
+                            };
+                            lane_painter.add(Shape::convex_polygon(fi_poly, fi_fill, fi_stroke));
+                        }
 
                         let fo_rect = fade_out_handle_rect(fade_band, clip.fade_out_us, px_per_us);
                         let fo_hovered = hover_pos.is_some_and(|hp| fo_rect.expand(3.0).contains(hp));
@@ -627,4 +700,298 @@ pub(super) fn draw_track_clips(
                         lane_painter.add(Shape::convex_polygon(fo_poly, fo_fill, fo_stroke));
                     }
                 }
+
+                // Second pass: draw transition indicators on top of both clips A and B
+                for clip in &track.clips {
+                    let Some(tr) = clip.transition_in else {
+                        continue;
+                    };
+                    let prev_idx =
+                        yuicut_core::find_previous_adjacent_or_overlapping_clip(track, clip.id);
+                    let (zone_start_us, zone_end_us) = match tr.kind {
+                        yuicut_core::TransitionKind::Crossfade => {
+                            let Some(pi) = prev_idx else {
+                                continue;
+                            };
+                            let overlap_end = track.clips[pi]
+                                .timeline_end_us()
+                                .min(clip.timeline_end_us());
+                            if overlap_end <= clip.timeline_start_us {
+                                continue;
+                            }
+                            (clip.timeline_start_us, overlap_end)
+                        }
+                        yuicut_core::TransitionKind::DipToBlack => {
+                            let Some(pi) = prev_idx else {
+                                continue;
+                            };
+                            let half = tr.duration_us / 2;
+                            let start = (clip.timeline_start_us - half)
+                                .max(track.clips[pi].timeline_start_us);
+                            let end = (clip.timeline_start_us + half).min(clip.timeline_end_us());
+                            (start, end)
+                        }
+                    };
+
+                    let mut zx0 = time_to_x(zone_start_us);
+                    let mut zx1 = time_to_x(zone_end_us);
+                    if zx1 - zx0 < 10.0 {
+                        let mid = (zx0 + zx1) * 0.5;
+                        zx0 = mid - 5.0;
+                        zx1 = mid + 5.0;
+                    }
+                    let zone_rect = Rect::from_min_max(
+                        Pos2::new(zx0, y0 + 3.0),
+                        Pos2::new(zx1, y1 - 3.0),
+                    );
+                    if !zone_rect.intersects(lane_clip_rect) {
+                        continue;
+                    }
+
+                    match tr.kind {
+                        yuicut_core::TransitionKind::Crossfade => {
+                            lane_painter.rect_filled(
+                                zone_rect,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(124, 58, 237, 42),
+                            );
+
+                            let has_audio = clip_has_audio(&app.project, clip, track.kind)
+                                || prev_idx.is_some_and(|pi| {
+                                    clip_has_audio(&app.project, &track.clips[pi], track.kind)
+                                });
+                            let wave_rect_opt = clip_audio_wave_rect(
+                                zone_rect,
+                                track.kind,
+                                has_audio,
+                                track.collapsed,
+                            );
+                            let (video_band, audio_band) = match track.kind {
+                                TrackKind::Audio => {
+                                    (None, Some(wave_rect_opt.unwrap_or(zone_rect)))
+                                }
+                                _ => {
+                                    if let Some(wr) = wave_rect_opt {
+                                        let vb = (wr.top() - zone_rect.top() >= 4.0).then_some(
+                                            Rect::from_min_max(
+                                                zone_rect.min,
+                                                Pos2::new(zone_rect.right(), wr.top()),
+                                            ),
+                                        );
+                                        (vb, Some(wr))
+                                    } else {
+                                        (Some(zone_rect), None)
+                                    }
+                                }
+                            };
+
+                            if let Some(vb) = video_band {
+                                draw_vegas_crossfade_band(&lane_painter, vb, false);
+                            }
+                            if let Some(ab) = audio_band {
+                                draw_vegas_crossfade_band(&lane_painter, ab, true);
+                            }
+
+                            let is_sel = app.is_clip_selected(clip.id)
+                                || prev_idx.is_some_and(|pi| {
+                                    app.is_clip_selected(track.clips[pi].id)
+                                });
+                            let outer_stroke = if is_sel {
+                                Stroke::new(1.6_f32, ACCENT_PURPLE_LIGHT)
+                            } else {
+                                Stroke::new(
+                                    1.2_f32,
+                                    Color32::from_rgba_unmultiplied(196, 181, 253, 200),
+                                )
+                            };
+                            lane_painter.rect_stroke(
+                                zone_rect,
+                                CornerRadius::same(2),
+                                outer_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+
+                            if zone_rect.width() >= 26.0 {
+                                let label =
+                                    format!("{:.1}s", tr.duration_us as f64 / 1_000_000.0);
+                                let galley = lane_painter.layout_no_wrap(
+                                    label,
+                                    FontId::proportional(9.5),
+                                    TEXT_PRIMARY,
+                                );
+                                let pill_sz = galley.size() + Vec2::new(8.0, 3.0);
+                                let pill_center = video_band
+                                    .filter(|b| b.height() >= 16.0)
+                                    .unwrap_or(zone_rect)
+                                    .center();
+                                let pill_rect = Rect::from_center_size(pill_center, pill_sz);
+                                lane_painter.rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgba_unmultiplied(15, 17, 23, 220),
+                                );
+                                lane_painter.rect_stroke(
+                                    pill_rect,
+                                    CornerRadius::same(3),
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(196, 181, 253, 120),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                lane_painter.galley(
+                                    pill_rect.min + Vec2::new(4.0, 1.5),
+                                    galley,
+                                    TEXT_PRIMARY,
+                                );
+                            }
+                        }
+                        yuicut_core::TransitionKind::DipToBlack => {
+                            let fill_col = Color32::from_rgba_unmultiplied(18, 18, 28, 132);
+                            let border_col = Color32::from_rgba_unmultiplied(180, 184, 210, 200);
+                            let x_col = Color32::from_rgba_unmultiplied(220, 224, 240, 175);
+                            lane_painter.rect_filled(zone_rect, CornerRadius::same(3), fill_col);
+                            lane_painter.rect_stroke(
+                                zone_rect,
+                                CornerRadius::same(3),
+                                Stroke::new(1.2_f32, border_col),
+                                egui::StrokeKind::Inside,
+                            );
+                            lane_painter.line_segment(
+                                [zone_rect.left_top(), zone_rect.right_bottom()],
+                                Stroke::new(1.2_f32, x_col),
+                            );
+                            lane_painter.line_segment(
+                                [zone_rect.left_bottom(), zone_rect.right_top()],
+                                Stroke::new(1.2_f32, x_col),
+                            );
+
+                            if zone_rect.width() >= 26.0 {
+                                let label =
+                                    format!("{:.1}s", tr.duration_us as f64 / 1_000_000.0);
+                                let galley = lane_painter.layout_no_wrap(
+                                    label,
+                                    FontId::proportional(9.5),
+                                    TEXT_PRIMARY,
+                                );
+                                let pill_sz = galley.size() + Vec2::new(8.0, 3.0);
+                                let pill_rect = Rect::from_center_size(zone_rect.center(), pill_sz);
+                                lane_painter.rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgba_unmultiplied(15, 17, 23, 210),
+                                );
+                                lane_painter.galley(
+                                    pill_rect.min + Vec2::new(4.0, 1.5),
+                                    galley,
+                                    TEXT_PRIMARY,
+                                );
+                            }
+                        }
+                    }
+                }
+}
+
+fn draw_vegas_crossfade_band(painter: &egui::Painter, band: Rect, is_audio: bool) {
+    if band.width() <= 0.5 || band.height() <= 0.5 {
+        return;
+    }
+    const STEPS: usize = 16;
+    let curve = if is_audio {
+        Clip::vegas_audio_fade_curve
+    } else {
+        Clip::vegas_video_fade_curve
+    };
+
+    let mut pts_a = Vec::with_capacity(STEPS + 1);
+    let mut pts_b = Vec::with_capacity(STEPS + 1);
+    for s in 0..=STEPS {
+        let u = s as f32 / STEPS as f32;
+        let x = band.left() + u * band.width();
+        let ya = band.bottom() - curve(1.0 - u) * band.height();
+        let yb = band.bottom() - curve(u) * band.height();
+        pts_a.push(Pos2::new(x, ya));
+        pts_b.push(Pos2::new(x, yb));
+    }
+
+    let top_wedge_col = if is_audio {
+        Color32::from_rgba_unmultiplied(10, 12, 18, 95)
+    } else {
+        Color32::from_rgba_unmultiplied(10, 12, 18, 125)
+    };
+    let side_a_col = if is_audio {
+        Color32::from_rgba_unmultiplied(52, 211, 153, 36)
+    } else {
+        Color32::from_rgba_unmultiplied(139, 92, 246, 52)
+    };
+    let side_b_col = if is_audio {
+        Color32::from_rgba_unmultiplied(110, 231, 183, 46)
+    } else {
+        Color32::from_rgba_unmultiplied(167, 139, 250, 68)
+    };
+
+    for s in 0..STEPS {
+        let x0 = pts_a[s].x;
+        let x1 = pts_a[s + 1].x;
+        if x1 - x0 < 0.25 {
+            continue;
+        }
+        let ya0 = pts_a[s].y;
+        let ya1 = pts_a[s + 1].y;
+        let yb0 = pts_b[s].y;
+        let yb1 = pts_b[s + 1].y;
+
+        let top_min_y0 = ya0.min(yb0);
+        let top_min_y1 = ya1.min(yb1);
+        if (top_min_y0 - band.top()) > 0.25 || (top_min_y1 - band.top()) > 0.25 {
+            let quad = vec![
+                Pos2::new(x0, band.top()),
+                Pos2::new(x1, band.top()),
+                Pos2::new(x1, top_min_y1),
+                Pos2::new(x0, top_min_y0),
+            ];
+            painter.add(Shape::convex_polygon(quad, top_wedge_col, Stroke::NONE));
+        }
+
+        if ((yb0 - ya0).abs() > 0.25 || (yb1 - ya1).abs() > 0.25)
+            && (ya0 - yb0) * (ya1 - yb1) >= 0.0
+        {
+            let u_mid = (s as f32 + 0.5) / STEPS as f32;
+            let side_col = if u_mid < 0.5 { side_a_col } else { side_b_col };
+            let quad = if ya0 <= yb0 && ya1 <= yb1 {
+                vec![
+                    Pos2::new(x0, ya0),
+                    Pos2::new(x1, ya1),
+                    Pos2::new(x1, yb1),
+                    Pos2::new(x0, yb0),
+                ]
+            } else {
+                vec![
+                    Pos2::new(x0, yb0),
+                    Pos2::new(x1, yb1),
+                    Pos2::new(x1, ya1),
+                    Pos2::new(x0, ya0),
+                ]
+            };
+            painter.add(Shape::convex_polygon(quad, side_col, Stroke::NONE));
+        }
+    }
+
+    let halo_stroke = Stroke::new(2.6_f32, Color32::from_rgba_unmultiplied(10, 12, 18, 155));
+    painter.add(Shape::line(pts_a.clone(), halo_stroke));
+    painter.add(Shape::line(pts_b.clone(), halo_stroke));
+
+    let (stroke_a, stroke_b) = if is_audio {
+        (
+            Stroke::new(1.35_f32, Color32::from_rgba_unmultiplied(110, 231, 183, 215)),
+            Stroke::new(1.45_f32, Color32::from_rgba_unmultiplied(220, 252, 231, 235)),
+        )
+    } else {
+        (
+            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(216, 180, 254, 225)),
+            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(245, 243, 255, 245)),
+        )
+    };
+    painter.add(Shape::line(pts_a, stroke_a));
+    painter.add(Shape::line(pts_b, stroke_b));
 }

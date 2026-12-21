@@ -1,7 +1,89 @@
 use super::*;
 use yuicut_media::VideoStreamKey;
 
+/// Applies brightness, contrast, and saturation matching FFmpeg `eq` onto a `ColorImage`.
+pub fn apply_color_adjust_to_image(src: &egui::ColorImage, adj: &ColorAdjust) -> egui::ColorImage {
+    let c = adj.clamped();
+    if c.is_identity() {
+        return src.clone();
+    }
+    let brightness = c.brightness;
+    let contrast = c.contrast;
+    let saturation = c.saturation;
+    let do_sat = (saturation - 1.0).abs() > 1e-3;
+
+    let mut pixels = Vec::with_capacity(src.pixels.len());
+    for &px in &src.pixels {
+        let a = px.a();
+        if a == 0 {
+            pixels.push(egui::Color32::TRANSPARENT);
+            continue;
+        }
+        let [ri, gi, bi, ai] = if a == 255 {
+            [px.r(), px.g(), px.b(), 255]
+        } else {
+            px.to_srgba_unmultiplied()
+        };
+        let mut r = (ri as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
+        let mut g = (gi as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
+        let mut b = (bi as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
+        if do_sat {
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            r = luma + (r - luma) * saturation;
+            g = luma + (g - luma) * saturation;
+            b = luma + (b - luma) * saturation;
+        }
+        let ro = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let go = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let bo = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if ai == 255 {
+            pixels.push(egui::Color32::from_rgb(ro, go, bo));
+        } else {
+            pixels.push(egui::Color32::from_rgba_unmultiplied(ro, go, bo, ai));
+        }
+    }
+    egui::ColorImage {
+        size: src.size,
+        pixels,
+    }
+}
+
 impl YuiCutApp {
+    pub fn update_vu_levels(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.vu_last_tick)
+            .as_secs_f32()
+            .clamp(0.0, 0.2);
+        self.vu_last_tick = now;
+
+        let (raw_l, raw_r) = if self.is_playing {
+            self.audio_player.levels()
+        } else {
+            (0.0, 0.0)
+        };
+        let falloff = (dt * 2.4).min(1.0);
+
+        self.vu_level_l = if raw_l >= self.vu_level_l {
+            raw_l
+        } else {
+            (self.vu_level_l - falloff).max(raw_l)
+        };
+        self.vu_level_r = if raw_r >= self.vu_level_r {
+            raw_r
+        } else {
+            (self.vu_level_r - falloff).max(raw_r)
+        };
+        if self.vu_level_l < 0.002 {
+            self.vu_level_l = 0.0;
+        }
+        if self.vu_level_r < 0.002 {
+            self.vu_level_r = 0.0;
+        }
+        if !self.is_playing && (self.vu_level_l > 0.0 || self.vu_level_r > 0.0) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
     pub fn stop_all_video_streams(&mut self) {
         for stream in self.video_streams.values_mut() {
             stream.stop();
@@ -53,10 +135,22 @@ impl YuiCutApp {
         self.project.fps.clamp(12.0, 144.0)
     }
 
-    fn start_video_streams_at_playhead(&mut self) {
+    pub fn playback_asset(&self, asset_id: Uuid) -> Option<MediaAsset> {
+        let mut asset = self.project.find_asset(asset_id)?.clone();
+        if self.prefs.use_proxies && asset.kind == MediaKind::Video {
+            if let Some(proxy_path) = self.proxy_paths.get(&asset_id) {
+                if proxy_path.is_file() {
+                    asset.path = proxy_path.clone();
+                }
+            }
+        }
+        Some(asset)
+    }
+
+    pub(super) fn start_video_streams_at_playhead(&mut self) {
         let active_clips = active_visual_clips_at(&self.project, self.playhead_us);
         let mut wanted_ids: HashSet<Uuid> = HashSet::new();
-        let mut to_start: Vec<(Uuid, MediaAsset, TimeUs, TimeUs, f32)> = Vec::new();
+        let mut to_start: Vec<(Uuid, MediaAsset, TimeUs, TimeUs, f32, ColorAdjust)> = Vec::new();
 
         for item in &active_clips {
             if item.track_kind != TrackKind::Video {
@@ -68,7 +162,7 @@ impl YuiCutApp {
             if self.missing_asset_ids.contains(&asset_id) {
                 continue;
             }
-            let Some(asset) = self.project.find_asset(asset_id).cloned() else {
+            let Some(asset) = self.playback_asset(asset_id) else {
                 continue;
             };
             if asset.kind != MediaKind::Video {
@@ -78,7 +172,14 @@ impl YuiCutApp {
             let remaining_us = (item.clip.timeline_end_us() - self.playhead_us).max(16_000);
             let speed = item.clip.effective_speed();
             wanted_ids.insert(item.clip.id);
-            to_start.push((item.clip.id, asset, src_start_us, remaining_us, speed));
+            to_start.push((
+                item.clip.id,
+                asset,
+                src_start_us,
+                remaining_us,
+                speed,
+                item.clip.color_adjust,
+            ));
         }
 
         let stale_ids: Vec<Uuid> = self
@@ -93,12 +194,13 @@ impl YuiCutApp {
             }
         }
 
-        for (clip_id, asset, src_start_us, remaining_us, speed) in to_start {
+        for (clip_id, asset, src_start_us, remaining_us, speed, color_adjust) in to_start {
             let key = VideoStreamKey {
                 clip_id,
                 asset_id: asset.id,
                 max_width: self.preview_max_width,
                 speed_milli: (speed * 1000.0).round() as u32,
+                color_key: color_adjust.cache_key(),
             };
             let notify_ctx = self.egui_ctx.clone();
             let stream = self.video_streams.entry(clip_id).or_default();
@@ -110,6 +212,7 @@ impl YuiCutApp {
                 src_start_us,
                 remaining_us,
                 speed,
+                color_adjust,
                 move || {
                     notify_ctx.request_repaint();
                 },
@@ -239,7 +342,7 @@ impl YuiCutApp {
             if self.missing_asset_ids.contains(&asset_id) {
                 continue;
             }
-            let Some(asset) = self.project.find_asset(asset_id).cloned() else {
+            let Some(asset) = self.playback_asset(asset_id) else {
                 continue;
             };
 
@@ -248,11 +351,13 @@ impl YuiCutApp {
 
             if self.is_playing && asset.kind == MediaKind::Video {
                 let speed = item.clip.effective_speed();
+                let color_adjust = item.clip.color_adjust;
                 let key = VideoStreamKey {
                     clip_id,
                     asset_id: asset.id,
                     max_width: self.preview_max_width,
                     speed_milli: (speed * 1000.0).round() as u32,
+                    color_key: color_adjust.cache_key(),
                 };
                 let needs_start = self
                     .video_streams
@@ -271,6 +376,7 @@ impl YuiCutApp {
                         src_time_us,
                         remaining_us,
                         speed,
+                        color_adjust,
                         move || {
                             notify_ctx.request_repaint();
                         },
@@ -288,20 +394,27 @@ impl YuiCutApp {
                 continue;
             }
 
+            let color_adj = item.clip.color_adjust.clamped();
+            let color_key = color_adj.cache_key();
             let key = FrameKey::from_time_us(asset.id, src_time_us, self.preview_max_width);
-            if self
-                .preview_textures
-                .get(&clip_id)
-                .is_some_and(|pt| pt.current_key() == Some(key) && pt.texture().is_some())
-            {
+            if self.preview_textures.get(&clip_id).is_some_and(|pt| {
+                pt.current_key() == Some(key)
+                    && pt.current_color_key() == color_key
+                    && pt.texture().is_some()
+            }) {
                 continue;
             }
 
             if let Some(cached) = self.frame_cache.get(&key) {
+                let display_img = if color_adj.is_identity() {
+                    cached
+                } else {
+                    Arc::new(apply_color_adjust_to_image(&cached, &color_adj))
+                };
                 self.preview_textures
                     .entry(clip_id)
                     .or_default()
-                    .update(ctx, key, cached);
+                    .update_with_color(ctx, key, color_key, display_img);
             } else if self.pending_keys.insert(key) {
                 let _ = self.decode_tx.send(DecodeRequest {
                     key,

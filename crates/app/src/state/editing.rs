@@ -51,6 +51,54 @@ impl YuiCutApp {
         }
     }
 
+    pub fn set_clip_transition(
+        &mut self,
+        clip_id: Uuid,
+        transition: Option<yuicut_core::ClipTransition>,
+    ) -> bool {
+        self.set_clip_transition_with_undo(clip_id, transition, true, None)
+    }
+
+    pub fn set_clip_transition_with_undo(
+        &mut self,
+        clip_id: Uuid,
+        transition: Option<yuicut_core::ClipTransition>,
+        discrete: bool,
+        continuous_key: Option<&'static str>,
+    ) -> bool {
+        let before = self.project.clone();
+        if yuicut_core::set_clip_transition(&mut self.project, clip_id, transition).is_err() {
+            return false;
+        }
+        if self.project == before {
+            return false;
+        }
+
+        if discrete {
+            self.inspector_edit_session = None;
+            self.history.push(before);
+        } else if let Some(field_key) = continuous_key {
+            let same_session = self.inspector_edit_session
+                == Some(InspectorEditSession { clip_id, field_key });
+            if !same_session {
+                self.inspector_edit_session = Some(InspectorEditSession { clip_id, field_key });
+                self.history.push(before);
+            }
+        } else {
+            self.inspector_edit_session = None;
+            self.history.push(before);
+        }
+
+        self.mark_dirty();
+        if self.is_playing {
+            for (_, mut s) in self.video_streams.drain() {
+                s.stop();
+            }
+            self.restart_audio_from_playhead();
+        }
+        true
+    }
+
     pub fn select_single_clip(&mut self, id: Uuid) {
         if self.selected_clip_id != Some(id) {
             self.inspector_edit_session = None;
@@ -223,9 +271,44 @@ impl YuiCutApp {
         if self.project.range_in_us.is_some() || self.project.range_out_us.is_some() {
             self.project.range_in_us = None;
             self.project.range_out_us = None;
-            self.export_modal.export_range_only = false;
+            if matches!(self.export_modal.scope, ExportScope::InOutRange) {
+                self.export_modal.scope = ExportScope::FullTimeline;
+            }
             self.mark_dirty();
         }
+    }
+
+    pub fn add_marker_at_playhead(&mut self) {
+        self.push_undo_snapshot();
+        let label = format!("M{}", self.project.markers.len() + 1);
+        add_marker(&mut self.project, self.playhead_us.max(0), label);
+    }
+
+    pub fn delete_marker(&mut self, marker_id: Uuid) {
+        if !self.project.markers.iter().any(|m| m.id == marker_id) {
+            return;
+        }
+        self.push_undo_snapshot();
+        let _ = remove_marker(&mut self.project, marker_id);
+        if self.context_marker_id == Some(marker_id) {
+            self.context_marker_id = None;
+        }
+    }
+
+    pub fn jump_to_time(&mut self, time_us: TimeUs) {
+        self.stop_playback();
+        self.playhead_us = time_us.max(0);
+    }
+
+    pub fn fit_timeline_to_project(&mut self) {
+        let total_secs = us_to_secs(self.project.total_duration_us()) as f32;
+        let avail_w = (self.timeline_viewport_width - 24.0).max(120.0);
+        if total_secs > 0.05 {
+            self.zoom_px_per_sec = (avail_w / total_secs).clamp(2.0, 1600.0);
+        } else {
+            self.zoom_px_per_sec = 80.0;
+        }
+        self.scroll_x_px = 0.0;
     }
 
     pub fn push_undo_snapshot(&mut self) {
@@ -356,6 +439,7 @@ impl YuiCutApp {
                 self.stop_all_video_streams();
             }
         }
+        yuicut_core::sync_transitions_on_track(&mut self.project, track_idx, self.auto_crossfade);
     }
 
     pub fn split_at_playhead(&mut self) {
@@ -458,6 +542,7 @@ impl YuiCutApp {
             self.clear_clip_selection();
             for ti in affected_tracks {
                 self.close_gaps_and_focus_playhead(ti);
+                yuicut_core::sync_transitions_on_track(&mut self.project, ti, self.auto_crossfade);
             }
             self.sync_project_specs_from_timeline();
             self.restart_audio_from_playhead();
@@ -577,6 +662,212 @@ impl YuiCutApp {
             self.project.tracks[ti]
                 .clips
                 .sort_by_key(|c| c.timeline_start_us);
+            yuicut_core::sync_track_transitions(&mut self.project.tracks[ti], self.auto_crossfade);
         }
+    }
+
+    pub fn import_srt(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let cues = yuicut_core::parse_srt(&content);
+        if cues.is_empty() {
+            return Ok(0);
+        }
+        self.push_undo_snapshot();
+        let track_idx = self
+            .project
+            .tracks
+            .iter()
+            .position(|t| t.kind == TrackKind::Text && !t.locked)
+            .unwrap_or_else(|| yuicut_core::insert_track_at(&mut self.project, 0, TrackKind::Text));
+
+        let mut added = 0usize;
+        for cue in &cues {
+            let mut style = TextStyle::title_center(&cue.text);
+            style.pos_x = 0.5;
+            style.pos_y = 0.88;
+            style.font_size = 40.0;
+            style.outline_width = 2.5;
+            style.bg_enabled = false;
+
+            let label = cue
+                .text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| {
+                    let mut chars = l.chars();
+                    let short: String = chars.by_ref().take(24).collect();
+                    if chars.next().is_some() {
+                        format!("{short}...")
+                    } else {
+                        short
+                    }
+                })
+                .unwrap_or_else(|| "Subtitle".to_string());
+
+            let duration_us = (cue.end_us - cue.start_us).max(yuicut_core::MIN_CLIP_DURATION_US);
+            if yuicut_core::add_text_clip_to_track(
+                &mut self.project,
+                track_idx,
+                label,
+                style,
+                cue.start_us,
+                duration_us,
+            )
+            .is_ok()
+            {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn export_srt(&self, path: &std::path::Path) -> Result<usize, String> {
+        let mut cues: Vec<yuicut_core::SrtCue> = Vec::new();
+        for track in &self.project.tracks {
+            if track.hidden || track.kind != TrackKind::Text {
+                continue;
+            }
+            for clip in &track.clips {
+                if let ClipContent::Text(style) = &clip.content {
+                    cues.push(yuicut_core::SrtCue {
+                        start_us: clip.timeline_start_us,
+                        end_us: clip.timeline_end_us(),
+                        text: style.text.clone(),
+                    });
+                }
+            }
+        }
+        cues.sort_by_key(|c| (c.start_us, c.end_us));
+        let content = yuicut_core::format_srt(&cues);
+        std::fs::write(path, content).map_err(|e| e.to_string())?;
+        Ok(cues.len())
+    }
+
+    pub fn insert_freeze_frame(&mut self, clip_id: Uuid) -> Result<Uuid, String> {
+        const FREEZE_DUR_US: TimeUs = 3_000_000;
+
+        if !self.ffmpeg_ready {
+            return Err("FFmpeg unavailable".to_string());
+        }
+
+        let (track_idx, clip) = self
+            .project
+            .find_clip(clip_id)
+            .ok_or_else(|| "Clip not found".to_string())?;
+        let track = &self.project.tracks[track_idx];
+        if track.kind != TrackKind::Video {
+            return Err("Freeze frame is only supported on video tracks".to_string());
+        }
+        if track.locked {
+            return Err("Track is locked".to_string());
+        }
+        let asset_id = clip
+            .asset_id()
+            .ok_or_else(|| "Clip has no media asset".to_string())?;
+        let asset = self
+            .project
+            .find_asset(asset_id)
+            .ok_or_else(|| "Media asset not found".to_string())?;
+        if asset.kind != MediaKind::Video {
+            return Err("Freeze frame requires a video asset".to_string());
+        }
+        if self.is_asset_missing(asset_id) {
+            return Err("Media asset is missing".to_string());
+        }
+        if !clip.contains_time(self.playhead_us) {
+            return Err("Playhead is not inside the selected clip".to_string());
+        }
+
+        let asset_path = asset.path.clone();
+        let asset_name = asset.name.clone();
+        let asset_w = asset.width;
+        let asset_h = asset.height;
+        let asset_fps = asset.fps;
+        let clip_start = clip.timeline_start_us;
+        let clip_end = clip.timeline_end_us();
+        let clip_transform = clip.transform;
+        let clip_color = clip.color_adjust;
+        let src_time_us = clip.source_time_at(self.playhead_us);
+
+        let freeze_id = Uuid::new_v4();
+        let png_path = crate::state::persistence::default_media_cache_dir()
+            .join(format!("freeze_{freeze_id}.png"));
+
+        self.backend
+            .extract_video_frame_png(&asset_path, src_time_us, &png_path)
+            .map_err(|e| e.to_string())?;
+
+        self.stop_playback();
+        self.push_undo_snapshot();
+
+        let freeze_asset = MediaAsset {
+            id: freeze_id,
+            name: format!("{asset_name} (Freeze)"),
+            path: png_path.clone(),
+            kind: MediaKind::Image,
+            duration_us: FREEZE_DUR_US,
+            width: asset_w,
+            height: asset_h,
+            fps: asset_fps,
+            has_video: true,
+            has_audio: false,
+            modified_at_secs: std::fs::metadata(&png_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+        };
+        self.project.assets.push(freeze_asset.clone());
+        self.queue_thumbnail(freeze_asset);
+
+        let insert_at = if self.playhead_us >= clip_start + MIN_CLIP_DURATION_US
+            && self.playhead_us <= clip_end - MIN_CLIP_DURATION_US
+        {
+            let (_left_id, right_id) =
+                yuicut_core::split_clip_at(&mut self.project, clip_id, self.playhead_us)
+                    .map_err(|e| e.to_string())?;
+            for c in &mut self.project.tracks[track_idx].clips {
+                if c.timeline_start_us >= self.playhead_us || c.id == right_id {
+                    c.timeline_start_us += FREEZE_DUR_US;
+                }
+            }
+            self.playhead_us
+        } else if (self.playhead_us - clip_start).abs() <= (clip_end - self.playhead_us).abs() {
+            for c in &mut self.project.tracks[track_idx].clips {
+                if c.timeline_start_us >= clip_start {
+                    c.timeline_start_us += FREEZE_DUR_US;
+                }
+            }
+            clip_start
+        } else {
+            for c in &mut self.project.tracks[track_idx].clips {
+                if c.timeline_start_us >= clip_end {
+                    c.timeline_start_us += FREEZE_DUR_US;
+                }
+            }
+            clip_end
+        };
+
+        let new_clip_id = yuicut_core::add_media_clip_to_track(
+            &mut self.project,
+            track_idx,
+            freeze_id,
+            insert_at,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some((_, new_clip)) = self.project.find_clip_mut(new_clip_id) {
+            new_clip.duration_us = FREEZE_DUR_US;
+            new_clip.transform = clip_transform;
+            new_clip.color_adjust = clip_color;
+        }
+
+        yuicut_core::sync_transitions_on_track(&mut self.project, track_idx, self.auto_crossfade);
+        self.select_single_clip(new_clip_id);
+        self.ensure_asset_analyzed(freeze_id);
+        self.mark_dirty();
+
+        Ok(new_clip_id)
     }
 }

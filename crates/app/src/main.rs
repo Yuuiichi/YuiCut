@@ -53,6 +53,7 @@ impl eframe::App for YuiCutApp {
 
         ui::export_modal::show_export_modal(self, ctx);
         ui::preferences_modal::show_preferences_modal(self, ctx);
+        ui::help_modal::show_help_modal(self, ctx);
         ui::top_bar::show_unsaved_confirm_modal(self, ctx);
         ui::top_bar::show_autosave_recovery_modal(self, ctx);
     }
@@ -73,19 +74,68 @@ impl YuiCutApp {
             self.import_paths(ctx, dropped);
         }
 
+        // Handle Help modal toggle (F1) and Escape close before the help_modal_open guard
+        if !ctx.wants_keyboard_input()
+            && !self.export_modal.open
+            && !self.preferences_modal_open
+            && self.pending_confirm.is_none()
+            && !self.pending_autosave_recovery
+        {
+            let (f1, esc) = ctx.input(|i| (i.key_pressed(Key::F1), i.key_pressed(Key::Escape)));
+            if f1 {
+                self.help_modal_open = !self.help_modal_open;
+                if self.help_modal_open {
+                    self.help_modal_tab = crate::state::HelpModalTab::Shortcuts;
+                }
+                return;
+            }
+            if esc && self.help_modal_open {
+                self.help_modal_open = false;
+                return;
+            }
+        }
+
         // Skip global shortcuts while typing in a text field or a modal is open
         if ctx.wants_keyboard_input()
             || self.export_modal.open
             || self.preferences_modal_open
+            || self.help_modal_open
             || self.pending_confirm.is_some()
             || self.pending_autosave_recovery
         {
             return;
         }
 
-        let (space, split, del, undo, redo, save, copy, paste, dup, range_in, range_out, clear_range, prefs_key, left, right) = ctx.input(|i| {
+        let (
+            space,
+            j_key,
+            k_key,
+            l_key,
+            split,
+            del,
+            undo,
+            redo,
+            save,
+            copy,
+            paste,
+            dup,
+            range_in,
+            range_out,
+            clear_range,
+            prefs_key,
+            add_marker_key,
+            home_key,
+            end_key,
+            zoom_fit_key,
+            left,
+            right,
+        ) = ctx.input(|i| {
+            let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
             (
                 i.key_pressed(Key::Space),
+                no_ctrl_alt && i.key_pressed(Key::J),
+                no_ctrl_alt && i.key_pressed(Key::K),
+                no_ctrl_alt && i.key_pressed(Key::L),
                 (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::B))
                     || (i.modifiers.is_none() && i.key_pressed(Key::S)),
                 i.key_pressed(Key::Delete),
@@ -99,6 +149,10 @@ impl YuiCutApp {
                 i.modifiers.is_none() && i.key_pressed(Key::O),
                 i.modifiers.matches_logically(Modifiers::ALT) && i.key_pressed(Key::X),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Comma),
+                i.modifiers.is_none() && i.key_pressed(Key::M),
+                i.modifiers.is_none() && i.key_pressed(Key::Home),
+                i.modifiers.is_none() && i.key_pressed(Key::End),
+                i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Num0),
                 i.key_pressed(Key::ArrowLeft),
                 i.key_pressed(Key::ArrowRight),
             )
@@ -107,9 +161,33 @@ impl YuiCutApp {
         if prefs_key {
             self.preferences_modal_open = true;
         }
+        if add_marker_key {
+            self.add_marker_at_playhead();
+        }
+        if home_key {
+            self.jump_to_time(0);
+            self.scroll_x_px = 0.0;
+        }
+        if end_key {
+            let end = self.project.total_duration_us();
+            self.jump_to_time(end);
+        }
+        if zoom_fit_key {
+            self.fit_timeline_to_project();
+        }
 
         if space {
             self.toggle_playback();
+        }
+        if j_key {
+            self.stop_playback();
+            self.jump_to_time(self.playhead_us.saturating_sub(1_000_000));
+        }
+        if k_key {
+            self.stop_playback();
+        }
+        if l_key && !self.is_playing {
+            self.start_playback();
         }
         if split {
             self.split_at_playhead();

@@ -2,8 +2,8 @@ use crate::backend::{
     ExportCancelHandle, ExportProgress, MediaBackend, RgbaFrame, EXPORT_CANCELLED_ERR,
 };
 use crate::filtergraph::{
-    build_compress_file_command_args, build_export_command_args, DetectedGpuCodec, ExportCodec,
-    ExportSettings,
+    build_compress_file_command_args, build_export_command_args, build_snapshot_command_args,
+    DetectedGpuCodec, ExportCodec, ExportFormat, ExportSettings,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
@@ -68,6 +68,78 @@ impl FfmpegCliBackend {
         }
 
         serde_json::from_slice(&output.stdout).context("Failed to parse ffprobe JSON output")
+    }
+
+    pub fn export_snapshot(
+        &self,
+        project: &Project,
+        time_us: TimeUs,
+        output_path: &Path,
+    ) -> Result<()> {
+        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create snapshot directory {}", parent.display())
+            })?;
+        }
+        let args = build_snapshot_command_args(project, time_us, output_path);
+        let output = hidden_command(&self.ffmpeg_path)
+            .args(&args)
+            .output()
+            .with_context(|| {
+                format!(
+                    "Failed to run ffmpeg snapshot export to {}",
+                    output_path.display()
+                )
+            })?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "FFmpeg snapshot export failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn extract_video_frame_png(
+        &self,
+        src_path: &Path,
+        time_us: TimeUs,
+        dst_png: &Path,
+    ) -> Result<()> {
+        if let Some(parent) = dst_png.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create frame directory {}", parent.display())
+            })?;
+        }
+        let secs = yuicut_core::us_to_secs(time_us.max(0));
+        let output = hidden_command(&self.ffmpeg_path)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                &format!("{secs:.4}"),
+                "-i",
+            ])
+            .arg(src_path)
+            .args(["-an", "-sn", "-dn", "-frames:v", "1"])
+            .arg(dst_png)
+            .output()
+            .with_context(|| {
+                format!(
+                    "Failed to extract video frame from {} to {}",
+                    src_path.display(),
+                    dst_png.display()
+                )
+            })?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "FFmpeg video frame extraction failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -430,6 +502,37 @@ impl MediaBackend for FfmpegCliBackend {
             status: "Starting FFmpeg export...".into(),
         });
 
+        if settings.format.is_audio_only() {
+            let args = build_export_command_args(project, settings);
+            let status_prefix = match settings.format {
+                ExportFormat::AudioMp3 => "Exporting MP3...",
+                ExportFormat::AudioWav => "Exporting WAV...",
+                ExportFormat::Mp4H264 | ExportFormat::Mp4Hevc => unreachable!(),
+            };
+            if let Err(e) = run_ffmpeg_export_pass(
+                &self.ffmpeg_path,
+                &args,
+                total_us,
+                export_fps,
+                0.0,
+                0.99,
+                status_prefix,
+                &cancel,
+                on_progress.as_ref(),
+            ) {
+                cleanup_export_artifacts(&settings.output_path, None);
+                if cancel.is_cancelled() || e.to_string().contains(EXPORT_CANCELLED_ERR) {
+                    return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                }
+                return Err(e);
+            }
+            if cancel.is_cancelled() {
+                cleanup_export_artifacts(&settings.output_path, None);
+                return Err(anyhow!(EXPORT_CANCELLED_ERR));
+            }
+            return Ok(());
+        }
+
         let chosen_codec = if settings.codec.is_gpu() {
             let mut gpu_candidates = vec![settings.codec];
             for g in &self.available_gpu_codecs {
@@ -785,6 +888,66 @@ fn run_ffmpeg_export_pass(
 
     if !status.success() {
         return Err(anyhow!("FFmpeg export failed: {}", stderr_text.trim()));
+    }
+
+    Ok(())
+}
+
+pub fn generate_video_proxy(ffmpeg_path: &Path, src_path: &Path, dst_path: &Path) -> Result<()> {
+    if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create proxy directory {}", parent.display()))?;
+    }
+
+    let tmp_path = dst_path.with_extension("tmp.mp4");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let output = hidden_command(ffmpeg_path)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src_path)
+        .args([
+            "-vf",
+            "scale=1280:-2:flags=fast_bilinear",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "24",
+            "-g",
+            "15",
+            "-an",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&tmp_path)
+        .output()
+        .with_context(|| {
+            format!(
+                "Failed to run ffmpeg proxy generation for {}",
+                src_path.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "ffmpeg proxy generation failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    if std::fs::rename(&tmp_path, dst_path).is_err() {
+        let _ = std::fs::remove_file(dst_path);
+        std::fs::rename(&tmp_path, dst_path).with_context(|| {
+            format!(
+                "Failed to move proxy from {} to {}",
+                tmp_path.display(),
+                dst_path.display()
+            )
+        })?;
     }
 
     Ok(())

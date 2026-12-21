@@ -7,6 +7,9 @@ pub type TimeUs = i64;
 
 pub const US_PER_SEC: TimeUs = 1_000_000;
 pub const MIN_CLIP_DURATION_US: TimeUs = 100_000; // 0.1s
+pub const MIN_TRANSITION_DURATION_US: TimeUs = 100_000; // 0.1s
+pub const MAX_TRANSITION_DURATION_US: TimeUs = 3_000_000; // 3.0s
+pub const DEFAULT_TRANSITION_DURATION_US: TimeUs = 500_000; // 0.5s
 pub const MIN_CLIP_SPEED: f32 = 0.25;
 pub const MAX_CLIP_SPEED: f32 = 8.0;
 
@@ -99,6 +102,10 @@ pub struct ClipTransform {
     pub rotation_deg: f32,
     pub flip_h: bool,
     pub flip_v: bool,
+    pub crop_left: f32,
+    pub crop_right: f32,
+    pub crop_top: f32,
+    pub crop_bottom: f32,
 }
 
 impl Default for ClipTransform {
@@ -110,11 +117,29 @@ impl Default for ClipTransform {
             rotation_deg: 0.0,
             flip_h: false,
             flip_v: false,
+            crop_left: 0.0,
+            crop_right: 0.0,
+            crop_top: 0.0,
+            crop_bottom: 0.0,
         }
     }
 }
 
 impl ClipTransform {
+    pub fn clamped_crop(&self) -> (f32, f32, f32, f32) {
+        (
+            self.crop_left.clamp(0.0, 0.45),
+            self.crop_right.clamp(0.0, 0.45),
+            self.crop_top.clamp(0.0, 0.45),
+            self.crop_bottom.clamp(0.0, 0.45),
+        )
+    }
+
+    pub fn has_crop(&self) -> bool {
+        let (l, r, t, b) = self.clamped_crop();
+        l > 0.001 || r > 0.001 || t > 0.001 || b > 0.001
+    }
+
     pub fn is_identity(&self) -> bool {
         (self.scale - 1.0).abs() < 1e-4
             && self.pos_x.abs() < 1e-4
@@ -122,6 +147,86 @@ impl ClipTransform {
             && self.rotation_deg.abs() < 1e-3
             && !self.flip_h
             && !self.flip_v
+            && self.crop_left.abs() < 1e-4
+            && self.crop_right.abs() < 1e-4
+            && self.crop_top.abs() < 1e-4
+            && self.crop_bottom.abs() < 1e-4
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorAdjust {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+impl Default for ColorAdjust {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        }
+    }
+}
+
+impl ColorAdjust {
+    pub fn is_identity(&self) -> bool {
+        self.brightness.abs() < 1e-3
+            && (self.contrast - 1.0).abs() < 1e-3
+            && (self.saturation - 1.0).abs() < 1e-3
+    }
+
+    pub fn clamped(&self) -> Self {
+        Self {
+            brightness: if self.brightness.is_finite() {
+                self.brightness.clamp(-0.5, 0.5)
+            } else {
+                0.0
+            },
+            contrast: if self.contrast.is_finite() {
+                self.contrast.clamp(0.5, 2.0)
+            } else {
+                1.0
+            },
+            saturation: if self.saturation.is_finite() {
+                self.saturation.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
+        }
+    }
+
+    pub fn cache_key(&self) -> (i16, i16, i16) {
+        let c = self.clamped();
+        (
+            (c.brightness * 1000.0).round() as i16,
+            (c.contrast * 1000.0).round() as i16,
+            (c.saturation * 1000.0).round() as i16,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineMarker {
+    pub id: Uuid,
+    pub time_us: TimeUs,
+    pub label: String,
+    pub color: [u8; 4],
+}
+
+impl TimelineMarker {
+    pub const DEFAULT_COLOR: [u8; 4] = [250, 204, 21, 255];
+
+    pub fn new(time_us: TimeUs, label: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            time_us: time_us.max(0),
+            label: label.into(),
+            color: Self::DEFAULT_COLOR,
+        }
     }
 }
 
@@ -206,6 +311,18 @@ impl TextStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionKind {
+    Crossfade,
+    DipToBlack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipTransition {
+    pub kind: TransitionKind,
+    pub duration_us: TimeUs,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClipContent {
     Media { asset_id: Uuid },
@@ -225,11 +342,19 @@ pub struct Clip {
     pub fade_in_us: TimeUs,
     pub fade_out_us: TimeUs,
     #[serde(default)]
+    pub transition_in: Option<ClipTransition>,
+    #[serde(default)]
     pub audio_detached: bool,
     #[serde(default)]
     pub transform: ClipTransform,
     #[serde(default = "default_speed")]
     pub speed: f32,
+    #[serde(default)]
+    pub audio_denoise: bool,
+    #[serde(default)]
+    pub audio_normalize: bool,
+    #[serde(default)]
+    pub color_adjust: ColorAdjust,
 }
 
 impl Clip {
@@ -245,9 +370,13 @@ impl Clip {
             opacity: 1.0,
             fade_in_us: 0,
             fade_out_us: 0,
+            transition_in: None,
             audio_detached: false,
             transform: ClipTransform::default(),
             speed: 1.0,
+            audio_denoise: false,
+            audio_normalize: false,
+            color_adjust: ColorAdjust::default(),
         }
     }
 
@@ -268,9 +397,13 @@ impl Clip {
             opacity: 1.0,
             fade_in_us: 0,
             fade_out_us: 0,
+            transition_in: None,
             audio_detached: false,
             transform: ClipTransform::default(),
             speed: 1.0,
+            audio_denoise: false,
+            audio_normalize: false,
+            color_adjust: ColorAdjust::default(),
         }
     }
 
@@ -307,6 +440,23 @@ impl Clip {
         (t * std::f32::consts::FRAC_PI_2).sin()
     }
 
+    /// Effective video/audio fade-in duration combining `fade_in_us` and `transition_in`.
+    /// Crossfade fades clip B in over `duration_us`; DipToBlack fades clip B in over `duration_us / 2`.
+    pub fn effective_fade_in_us(&self) -> TimeUs {
+        let trans_fi = match self.transition_in {
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us,
+            }) => duration_us.max(0),
+            Some(ClipTransition {
+                kind: TransitionKind::DipToBlack,
+                duration_us,
+            }) => (duration_us / 2).max(0),
+            None => 0,
+        };
+        self.fade_in_us.max(trans_fi).clamp(0, self.duration_us)
+    }
+
     /// Computes effective opacity (0.0..=1.0) at a given timeline timestamp,
     /// applying VEGAS-style Smooth Cubic Fade-in and Fade-out animations.
     pub fn effective_opacity_at(&self, timeline_time_us: TimeUs) -> f32 {
@@ -318,7 +468,7 @@ impl Clip {
 
         let mut factor = 1.0_f32;
 
-        let fi = self.fade_in_us.clamp(0, self.duration_us);
+        let fi = self.effective_fade_in_us();
         if fi > 0 && local < fi {
             factor = factor.min(Self::vegas_video_fade_curve(local as f32 / fi as f32));
         }
@@ -413,6 +563,10 @@ pub struct Project {
     pub range_in_us: Option<TimeUs>,
     #[serde(default)]
     pub range_out_us: Option<TimeUs>,
+    #[serde(default)]
+    pub custom_canvas: bool,
+    #[serde(default)]
+    pub markers: Vec<TimelineMarker>,
 }
 
 impl Project {
@@ -433,6 +587,8 @@ impl Project {
             ],
             range_in_us: None,
             range_out_us: None,
+            custom_canvas: false,
+            markers: Vec::new(),
         }
     }
 
@@ -607,6 +763,7 @@ mod tests {
             rotation_deg: -15.5,
             flip_h: true,
             flip_v: false,
+            ..ClipTransform::default()
         };
         if let ClipContent::Text(ref mut s) = custom.content {
             s.font_path = Some("C:\\Windows\\Fonts\\impact.ttf".into());
@@ -621,5 +778,196 @@ mod tests {
         let rt: Clip = serde_json::from_str(&json).expect("deserialize custom clip");
         assert_eq!(rt, custom);
         assert!(!rt.transform.is_identity());
+    }
+
+    #[test]
+    fn test_color_adjust_and_audio_fx_serde_backward_compat() {
+        let clip_id = Uuid::new_v4();
+        let asset_id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{
+                "id": "{clip_id}",
+                "label": "Legacy Video",
+                "content": {{ "Media": {{ "asset_id": "{asset_id}" }} }},
+                "timeline_start_us": 0,
+                "source_in_us": 0,
+                "duration_us": 2000000,
+                "volume": 1.0,
+                "opacity": 1.0,
+                "fade_in_us": 0,
+                "fade_out_us": 0
+            }}"#
+        );
+
+        let decoded: Clip = serde_json::from_str(&legacy_json).expect("legacy clip must decode");
+        assert!(!decoded.audio_denoise);
+        assert!(!decoded.audio_normalize);
+        assert!(decoded.color_adjust.is_identity());
+        assert_eq!(decoded.color_adjust, ColorAdjust::default());
+
+        let mut custom = decoded.clone();
+        custom.audio_denoise = true;
+        custom.audio_normalize = true;
+        custom.color_adjust = ColorAdjust {
+            brightness: 0.15,
+            contrast: 1.25,
+            saturation: 0.8,
+        };
+        assert!(!custom.color_adjust.is_identity());
+
+        let json = serde_json::to_string(&custom).expect("serialize custom clip");
+        let rt: Clip = serde_json::from_str(&json).expect("deserialize custom clip");
+        assert_eq!(rt, custom);
+        assert!(rt.audio_denoise);
+        assert!(rt.audio_normalize);
+        assert!(!rt.color_adjust.is_identity());
+    }
+
+    #[test]
+    fn test_project_custom_canvas_and_markers_serde_backward_compat() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "name": "Legacy",
+            "width": 1920,
+            "height": 1080,
+            "fps": 30.0,
+            "assets": [],
+            "tracks": []
+        }"#;
+
+        let decoded: Project =
+            serde_json::from_str(legacy_json).expect("legacy project must decode");
+        assert!(!decoded.custom_canvas);
+        assert!(decoded.markers.is_empty());
+
+        let mut custom = decoded.clone();
+        custom.custom_canvas = true;
+        custom.width = 1080;
+        custom.height = 1920;
+        custom
+            .markers
+            .push(TimelineMarker::new(secs_to_us(3.5), "M1"));
+
+        let json = serde_json::to_string(&custom).expect("serialize custom project");
+        let rt: Project = serde_json::from_str(&json).expect("deserialize custom project");
+        assert_eq!(rt, custom);
+        assert!(rt.custom_canvas);
+        assert_eq!(rt.markers.len(), 1);
+        assert_eq!(rt.markers[0].label, "M1");
+        assert_eq!(rt.markers[0].time_us, secs_to_us(3.5));
+    }
+
+    #[test]
+    fn test_clip_transition_serde_backward_compat() {
+        let clip_id = Uuid::new_v4();
+        let asset_id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{
+                "id": "{clip_id}",
+                "label": "Legacy Video",
+                "content": {{ "Media": {{ "asset_id": "{asset_id}" }} }},
+                "timeline_start_us": 0,
+                "source_in_us": 0,
+                "duration_us": 4000000,
+                "volume": 1.0,
+                "opacity": 1.0,
+                "fade_in_us": 0,
+                "fade_out_us": 0
+            }}"#
+        );
+
+        let decoded: Clip = serde_json::from_str(&legacy_json).expect("legacy clip must decode");
+        assert_eq!(decoded.transition_in, None);
+
+        // Round-trip Crossfade and check Smooth Cubic midpoint opacity (0.5)
+        let mut crossfade_clip = decoded.clone();
+        crossfade_clip.transition_in = Some(ClipTransition {
+            kind: TransitionKind::Crossfade,
+            duration_us: secs_to_us(1.0),
+        });
+        let json_cf = serde_json::to_string(&crossfade_clip).expect("serialize crossfade clip");
+        let rt_cf: Clip = serde_json::from_str(&json_cf).expect("deserialize crossfade clip");
+        assert_eq!(rt_cf, crossfade_clip);
+        assert_eq!(rt_cf.effective_fade_in_us(), secs_to_us(1.0));
+        assert!((rt_cf.effective_opacity_at(secs_to_us(0.5)) - 0.5).abs() < 0.001);
+
+        // Round-trip DipToBlack and check Smooth Cubic midpoint opacity of fade-in half (0.5)
+        let mut dip_clip = decoded.clone();
+        dip_clip.transition_in = Some(ClipTransition {
+            kind: TransitionKind::DipToBlack,
+            duration_us: secs_to_us(1.0),
+        });
+        let json_dip = serde_json::to_string(&dip_clip).expect("serialize dip clip");
+        let rt_dip: Clip = serde_json::from_str(&json_dip).expect("deserialize dip clip");
+        assert_eq!(rt_dip, dip_clip);
+        assert_eq!(rt_dip.effective_fade_in_us(), secs_to_us(0.5));
+        assert!((rt_dip.effective_opacity_at(secs_to_us(0.25)) - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_clip_transform_crop_serde_backward_compat() {
+        let clip_id = Uuid::new_v4();
+        let asset_id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{
+                "id": "{clip_id}",
+                "label": "Legacy Video",
+                "content": {{ "Media": {{ "asset_id": "{asset_id}" }} }},
+                "timeline_start_us": 0,
+                "source_in_us": 0,
+                "duration_us": 2000000,
+                "transform": {{
+                    "scale": 1.0,
+                    "pos_x": 0.0,
+                    "pos_y": 0.0,
+                    "rotation_deg": 0.0,
+                    "flip_h": false,
+                    "flip_v": false
+                }},
+                "volume": 1.0,
+                "opacity": 1.0,
+                "fade_in_us": 0,
+                "fade_out_us": 0
+            }}"#
+        );
+
+        let decoded: Clip = serde_json::from_str(&legacy_json).expect("legacy clip must decode");
+        assert_eq!(decoded.transform.crop_left, 0.0);
+        assert_eq!(decoded.transform.crop_right, 0.0);
+        assert_eq!(decoded.transform.crop_top, 0.0);
+        assert_eq!(decoded.transform.crop_bottom, 0.0);
+        assert!(decoded.transform.is_identity());
+        assert!(!decoded.transform.has_crop());
+
+        // Round-trip custom crop values
+        let mut custom = decoded.clone();
+        custom.transform = ClipTransform {
+            crop_left: 0.1,
+            crop_right: 0.15,
+            crop_top: 0.05,
+            crop_bottom: 0.2,
+            ..ClipTransform::default()
+        };
+        assert!(!custom.transform.is_identity());
+        assert!(custom.transform.has_crop());
+
+        let json = serde_json::to_string(&custom).expect("serialize cropped clip");
+        let rt: Clip = serde_json::from_str(&json).expect("deserialize cropped clip");
+        assert_eq!(rt.transform.crop_left, 0.1);
+        assert_eq!(rt.transform.crop_right, 0.15);
+        assert_eq!(rt.transform.crop_top, 0.05);
+        assert_eq!(rt.transform.crop_bottom, 0.2);
+        assert!(!rt.transform.is_identity());
+        assert!(rt.transform.has_crop());
+
+        // Verify clamped_crop() clamps values > 0.45 to 0.45 and < 0.0 to 0.0
+        let out_of_range = ClipTransform {
+            crop_left: -0.1,
+            crop_right: 0.8,
+            crop_top: 0.2,
+            crop_bottom: 0.5,
+            ..ClipTransform::default()
+        };
+        assert_eq!(out_of_range.clamped_crop(), (0.0, 0.45, 0.2, 0.45));
     }
 }

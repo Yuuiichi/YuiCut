@@ -10,3 +10,5 @@ Thumbs.db
 autosave/
 yuicut_prefs.json
 yuicut_panic.log
+proxies/
+media_cache/

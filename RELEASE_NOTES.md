@@ -1,22 +1,24 @@
-# YuiCut `v0.1.0-beta.1`
+# YuiCut `v0.2.0-beta`
 
-First beta release of **YuiCut**, a native Windows desktop video editor written in Rust (`eframe`/`egui` + `wgpu` + FFmpeg), built to edit clips for social media and Discord quickly with minimal friction.
+Second beta release of **YuiCut**, a fast, lightweight native Rust desktop video editor (`eframe`/`egui` + `wgpu` + FFmpeg) built for editing social media and Discord clips with minimal friction.
 
-## What's Included in This Beta
+## What's New in `v0.2.0-beta`
 
-- Smooth streaming playback (original quality and source FPS) with synchronized audio and volume control.
-- Multi-track timeline with video filmstrip previews, visible audio waveforms, per-clip vertical volume bars, and audio/video detachment.
-- Vertical track reordering via the 6-dot grip handle on the track header and free track height resizing from the bottom header edge.
-- Quick splitting with `S` / `Ctrl + B` or the draggable scissors button (horizontal and vertical), with toggleable auto-close gaps and automatic playhead positioning.
-- Linear fade-in and fade-out handles directly on clip corners and in the Inspector.
-- Draggable on-screen text blocks with in-place double-click editing on the preview.
-- Redesigned card-based Inspector with high-contrast sliders, color swatches, and quick alignment controls.
-- Media Library with type/date sorting, marquee multi-selection, in-timeline indicator, and safe deletion (`Delete`).
-- Smart MP4 export with automatic GPU hardware encoder detection (NVENC / Media Foundation HW / AMF / QSV), explicit confirmation before CPU fallback, optional conditional Discord compression (≤ 20 MB), completion sound notification, and an **Open folder** button.
+- **Canvas Aspect Ratio Presets:** Switch cleanly between **Auto**, **16:9 (1920×1080)**, **9:16 (1080×1920)** for vertical clips, and **1:1 (1080×1080)**.
+- **Video Crop, Fit/Fill & Color Controls:** Per-clip Crop (Left/Right/Top/Bottom), quick **Fit** and **Fill** canvas buttons, plus **Brightness**, **Contrast**, and **Saturation** adjustments.
+- **Clip Transitions:** Seamless **Crossfade** and **Dip to Black** transitions with configurable duration.
+- **Audio Polish & Metering:** **Noise reduction** (80 Hz high-pass + FFT denoise), **loudness normalization** (-16 LUFS export / dynamic preview), and a live **Stereo VU meter (L/R)** in the preview panel.
+- **Subtitles (`.srt`):** Import and export standard `.srt` subtitle files directly from the File menu.
+- **720p Proxies:** Generate 720p proxies on demand (or automatically for videos over 1080p) for silky-smooth preview playback, with a **Clear Proxy Cache** control in Preferences.
+- **Workflow & QoL Improvements:**
+  - **Open Recent** projects menu.
+  - **Frame Snapshot** export (PNG/JPG) straight from the preview.
+  - **Help Menu:** Keyboard Shortcuts modal (`F1`) and About YuiCut dialog.
+  - **Bilingual UI (English / Spanish)** and portable Preferences (`Ctrl + ,`).
 
 ## Quick Install (Portable Windows x64)
 
-1. Download `YuiCut-v0.1.0-beta.1-windows-x64.zip`.
+1. Download `YuiCut-v0.2.0-beta-windows-x64.zip`.
 2. Extract the archive wherever you prefer.
 3. Run `YuiCut.exe` (already bundles `bin/ffmpeg.exe` and `bin/ffprobe.exe`).
 

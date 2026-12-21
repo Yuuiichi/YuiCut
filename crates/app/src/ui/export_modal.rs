@@ -1,4 +1,4 @@
-use crate::state::{ExportState, YuiCutApp};
+use crate::state::{ExportScope, ExportState, YuiCutApp};
 use crate::theme::{
     ACCENT_PURPLE, ACCENT_PURPLE_LIGHT, BG_CARD, BG_DARKEST, BG_PANEL, BORDER_SUBTLE, ERROR,
     SUCCESS, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
@@ -10,7 +10,7 @@ use egui::{
 };
 use std::path::Path;
 use yuicut_core::{format_timecode, us_to_secs};
-use yuicut_media::{compute_target_size_plan, ExportCodec};
+use yuicut_media::{compute_target_size_plan, ExportCodec, ExportFormat};
 
 const MODAL_WIDTH: f32 = 500.0;
 
@@ -34,7 +34,7 @@ fn export_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
-fn option_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+fn option_pill_enabled(ui: &mut Ui, label: &str, selected: bool, enabled: bool) -> egui::Response {
     let fill = if selected { ACCENT_PURPLE } else { BG_DARKEST };
     let border = if selected {
         ACCENT_PURPLE_LIGHT
@@ -43,16 +43,23 @@ fn option_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     };
     let text_col = if selected {
         TEXT_ON_ACCENT
-    } else {
+    } else if enabled {
         TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
     };
-    ui.add(
+    ui.add_enabled(
+        enabled,
         Button::new(RichText::new(label).size(11.5).color(text_col).strong())
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(0.0, 26.0)),
     )
+}
+
+fn option_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    option_pill_enabled(ui, label, selected, true)
 }
 
 fn open_export_folder(output_path: &Path) {
@@ -135,15 +142,28 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
             ui.spacing_mut().item_spacing.y = 8.0;
 
             let active_range = app.project.resolved_export_range();
+            if matches!(app.export_modal.scope, ExportScope::InOutRange) && active_range.is_none() {
+                app.export_modal.scope = ExportScope::FullTimeline;
+            }
+            if let ExportScope::SelectedClip { clip_id, .. } = app.export_modal.scope {
+                if app.project.find_clip(clip_id).is_none() {
+                    app.export_modal.scope = ExportScope::FullTimeline;
+                }
+            }
             let full_dur_us = app.project.total_duration_us();
-            let total_dur_us = if app.export_modal.export_range_only {
-                active_range
+            let total_dur_us = match app.export_modal.scope {
+                ExportScope::FullTimeline => full_dur_us,
+                ExportScope::InOutRange => active_range
                     .map(|(rin, rout)| (rout - rin).max(0))
-                    .unwrap_or(full_dur_us)
-            } else {
-                full_dur_us
+                    .unwrap_or(full_dur_us),
+                ExportScope::SelectedClip { clip_id, .. } => app
+                    .project
+                    .find_clip(clip_id)
+                    .map(|(_, c)| c.duration_us)
+                    .unwrap_or(full_dur_us),
             };
 
+            let is_audio_only = app.export_modal.format.is_audio_only();
             let done_form_snapshot = if matches!(app.export_modal.state, ExportState::Done { .. }) {
                 Some((
                     app.export_modal.video_title.clone(),
@@ -152,8 +172,10 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                     app.export_modal.height,
                     app.export_modal.fps.to_bits(),
                     app.export_modal.codec,
+                    app.export_modal.format,
+                    app.export_modal.crf,
                     app.export_modal.discord_compress_20mb,
-                    app.export_modal.export_range_only,
+                    app.export_modal.scope,
                 ))
             } else {
                 None
@@ -174,7 +196,16 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        paint_icon(ui.painter(), ir, Icon::Film, ACCENT_PURPLE_LIGHT);
+                        paint_icon(
+                            ui.painter(),
+                            ir,
+                            if is_audio_only {
+                                Icon::Music
+                            } else {
+                                Icon::Film
+                            },
+                            ACCENT_PURPLE_LIGHT,
+                        );
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&resolved_file_name)
@@ -184,18 +215,29 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                             )
                             .truncate(),
                         );
+                        let summary_meta = match app.export_modal.format {
+                            ExportFormat::AudioMp3 => format!(
+                                "MP3 · 192 kbps · {}",
+                                format_timecode(total_dur_us, app.project.fps)
+                            ),
+                            ExportFormat::AudioWav => format!(
+                                "WAV · 16-bit PCM · {}",
+                                format_timecode(total_dur_us, app.project.fps)
+                            ),
+                            ExportFormat::Mp4H264 | ExportFormat::Mp4Hevc => format!(
+                                "{}x{} · {} · {}",
+                                app.export_modal.width,
+                                app.export_modal.height,
+                                format_fps_label(app.export_modal.fps),
+                                format_timecode(total_dur_us, app.project.fps)
+                            ),
+                        };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "{}x{} · {} · {}",
-                                    app.export_modal.width,
-                                    app.export_modal.height,
-                                    format_fps_label(app.export_modal.fps),
-                                    format_timecode(total_dur_us, app.project.fps)
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(TEXT_MUTED),
+                                RichText::new(summary_meta)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
                             );
                         });
                     });
@@ -260,168 +302,239 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                         .spacing([12.0, 8.0])
                         .min_col_width(86.0)
                         .show(ui, |ui| {
-                            // Resolution
-                            ui.label(RichText::new(t.export_resolution).size(12.0).color(TEXT_MUTED));
+                            // Format
+                            ui.label(RichText::new(t.export_format).size(12.0).color(TEXT_MUTED));
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                if let Some((bw, bh, _)) = base_specs {
-                                    if (bw, bh) != (1920, 1080) && (bw, bh) != (1280, 720) {
-                                        let orig_selected = app.export_modal.width == bw
-                                            && app.export_modal.height == bh;
-                                        if option_pill(
-                                            ui,
-                                            &format!("{bw}x{bh} {}", t.export_original_suffix),
-                                            orig_selected,
-                                        )
-                                        .clicked()
-                                        {
-                                            app.export_modal.width = bw;
-                                            app.export_modal.height = bh;
-                                        }
+                                for (fmt, lbl) in [
+                                    (ExportFormat::Mp4H264, t.export_fmt_mp4_h264),
+                                    (ExportFormat::Mp4Hevc, t.export_fmt_mp4_hevc),
+                                    (ExportFormat::AudioMp3, t.export_fmt_mp3),
+                                    (ExportFormat::AudioWav, t.export_fmt_wav),
+                                ] {
+                                    if option_pill(ui, lbl, app.export_modal.format == fmt).clicked()
+                                    {
+                                        app.export_modal.format = fmt;
                                     }
-                                }
-                                let label_1080 = if base_specs
-                                    .is_some_and(|(bw, bh, _)| bw == 1920 && bh == 1080)
-                                {
-                                    format!("1920x1080 {}", t.export_original_suffix)
-                                } else {
-                                    "1920x1080 (Full HD)".to_string()
-                                };
-                                if option_pill(
-                                    ui,
-                                    &label_1080,
-                                    app.export_modal.width == 1920
-                                        && app.export_modal.height == 1080,
-                                )
-                                .clicked()
-                                {
-                                    app.export_modal.width = 1920;
-                                    app.export_modal.height = 1080;
-                                }
-                                let label_720 = if base_specs
-                                    .is_some_and(|(bw, bh, _)| bw == 1280 && bh == 720)
-                                {
-                                    format!("1280x720 {}", t.export_original_suffix)
-                                } else {
-                                    "1280x720 (HD)".to_string()
-                                };
-                                if option_pill(
-                                    ui,
-                                    &label_720,
-                                    app.export_modal.width == 1280
-                                        && app.export_modal.height == 720,
-                                )
-                                .clicked()
-                                {
-                                    app.export_modal.width = 1280;
-                                    app.export_modal.height = 720;
                                 }
                             });
                             ui.end_row();
 
-                            // Frame rate
-                            ui.label(RichText::new(t.export_framerate).size(12.0).color(TEXT_MUTED));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                let custom_base_fps = base_specs
-                                    .map(|(_, _, f)| f)
-                                    .filter(|&f| (f - 30.0).abs() >= 0.5 && (f - 60.0).abs() >= 0.5);
-                                if let Some(bfps) = custom_base_fps {
+                            if !is_audio_only {
+                                // Resolution
+                                ui.label(RichText::new(t.export_resolution).size(12.0).color(TEXT_MUTED));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    let canvas_wh = (app.project.width, app.project.height);
+                                    if app.project.custom_canvas
+                                        && canvas_wh != (1920, 1080)
+                                        && canvas_wh != (1280, 720)
+                                    {
+                                        let sel = app.export_modal.width == canvas_wh.0
+                                            && app.export_modal.height == canvas_wh.1;
+                                        if option_pill(
+                                            ui,
+                                            &format!(
+                                                "{}x{} {}",
+                                                canvas_wh.0, canvas_wh.1, t.export_canvas_suffix
+                                            ),
+                                            sel,
+                                        )
+                                        .clicked()
+                                        {
+                                            app.export_modal.width = canvas_wh.0;
+                                            app.export_modal.height = canvas_wh.1;
+                                        }
+                                    }
+                                    if let Some((bw, bh, _)) = base_specs {
+                                        if (bw, bh) != (1920, 1080)
+                                            && (bw, bh) != (1280, 720)
+                                            && (!app.project.custom_canvas || (bw, bh) != canvas_wh)
+                                        {
+                                            let orig_selected = app.export_modal.width == bw
+                                                && app.export_modal.height == bh;
+                                            if option_pill(
+                                                ui,
+                                                &format!("{bw}x{bh} {}", t.export_original_suffix),
+                                                orig_selected,
+                                            )
+                                            .clicked()
+                                            {
+                                                app.export_modal.width = bw;
+                                                app.export_modal.height = bh;
+                                            }
+                                        }
+                                    }
+                                    let label_1080 = if base_specs
+                                        .is_some_and(|(bw, bh, _)| bw == 1920 && bh == 1080)
+                                    {
+                                        format!("1920x1080 {}", t.export_original_suffix)
+                                    } else {
+                                        "1920x1080 (Full HD)".to_string()
+                                    };
                                     if option_pill(
                                         ui,
-                                        &format!("{} {}", format_fps_label(bfps), t.export_original_suffix),
-                                        (app.export_modal.fps - bfps).abs() < 0.1,
+                                        &label_1080,
+                                        app.export_modal.width == 1920
+                                            && app.export_modal.height == 1080,
                                     )
                                     .clicked()
                                     {
-                                        app.export_modal.fps = bfps;
+                                        app.export_modal.width = 1920;
+                                        app.export_modal.height = 1080;
                                     }
-                                }
-                                let base_fps_30 = base_specs
-                                    .map(|(_, _, f)| f)
-                                    .filter(|&f| (f - 30.0).abs() < 0.5);
-                                let label_30 = if let Some(bfps) = base_fps_30 {
-                                    format!("{} {}", format_fps_label(bfps), t.export_original_suffix)
-                                } else {
-                                    "30 fps".to_string()
-                                };
-                                if option_pill(
-                                    ui,
-                                    &label_30,
-                                    (app.export_modal.fps - 30.0).abs() < 0.5,
-                                )
-                                .clicked()
-                                {
-                                    app.export_modal.fps = base_fps_30.unwrap_or(30.0);
-                                }
-                                let base_fps_60 = base_specs
-                                    .map(|(_, _, f)| f)
-                                    .filter(|&f| (f - 60.0).abs() < 0.5);
-                                let label_60 = if let Some(bfps) = base_fps_60 {
-                                    format!("{} {}", format_fps_label(bfps), t.export_original_suffix)
-                                } else {
-                                    "60 fps".to_string()
-                                };
-                                if option_pill(
-                                    ui,
-                                    &label_60,
-                                    (app.export_modal.fps - 60.0).abs() < 0.5,
-                                )
-                                .clicked()
-                                {
-                                    app.export_modal.fps = base_fps_60.unwrap_or(60.0);
-                                }
-                            });
-                            ui.end_row();
+                                    let label_720 = if base_specs
+                                        .is_some_and(|(bw, bh, _)| bw == 1280 && bh == 720)
+                                    {
+                                        format!("1280x720 {}", t.export_original_suffix)
+                                    } else {
+                                        "1280x720 (HD)".to_string()
+                                    };
+                                    if option_pill(
+                                        ui,
+                                        &label_720,
+                                        app.export_modal.width == 1280
+                                            && app.export_modal.height == 720,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.export_modal.width = 1280;
+                                        app.export_modal.height = 720;
+                                    }
+                                });
+                                ui.end_row();
 
-                            // Encoder
-                            ui.label(RichText::new(t.export_encoder).size(12.0).color(TEXT_MUTED));
-                            egui::ComboBox::from_id_salt("export_codec")
-                                .width(348.0)
-                                .selected_text(app.codec_display_label(app.export_modal.codec))
-                                .show_ui(ui, |ui| {
-                                    for (idx, gpu) in app.available_gpu_codecs.iter().enumerate() {
-                                        let label = if idx == 0 && app.available_gpu_codecs.len() > 1
+                                // Frame rate
+                                ui.label(RichText::new(t.export_framerate).size(12.0).color(TEXT_MUTED));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    let custom_base_fps = base_specs
+                                        .map(|(_, _, f)| f)
+                                        .filter(|&f| (f - 30.0).abs() >= 0.5 && (f - 60.0).abs() >= 0.5);
+                                    if let Some(bfps) = custom_base_fps {
+                                        if option_pill(
+                                            ui,
+                                            &format!("{} {}", format_fps_label(bfps), t.export_original_suffix),
+                                            (app.export_modal.fps - bfps).abs() < 0.1,
+                                        )
+                                        .clicked()
                                         {
-                                            format!("{} {}", gpu.display_label, t.export_recommended_suffix)
-                                        } else {
-                                            gpu.display_label.clone()
-                                        };
+                                            app.export_modal.fps = bfps;
+                                        }
+                                    }
+                                    let base_fps_30 = base_specs
+                                        .map(|(_, _, f)| f)
+                                        .filter(|&f| (f - 30.0).abs() < 0.5);
+                                    let label_30 = if let Some(bfps) = base_fps_30 {
+                                        format!("{} {}", format_fps_label(bfps), t.export_original_suffix)
+                                    } else {
+                                        "30 fps".to_string()
+                                    };
+                                    if option_pill(
+                                        ui,
+                                        &label_30,
+                                        (app.export_modal.fps - 30.0).abs() < 0.5,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.export_modal.fps = base_fps_30.unwrap_or(30.0);
+                                    }
+                                    let base_fps_60 = base_specs
+                                        .map(|(_, _, f)| f)
+                                        .filter(|&f| (f - 60.0).abs() < 0.5);
+                                    let label_60 = if let Some(bfps) = base_fps_60 {
+                                        format!("{} {}", format_fps_label(bfps), t.export_original_suffix)
+                                    } else {
+                                        "60 fps".to_string()
+                                    };
+                                    if option_pill(
+                                        ui,
+                                        &label_60,
+                                        (app.export_modal.fps - 60.0).abs() < 0.5,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.export_modal.fps = base_fps_60.unwrap_or(60.0);
+                                    }
+                                });
+                                ui.end_row();
+
+                                // Encoder
+                                ui.label(RichText::new(t.export_encoder).size(12.0).color(TEXT_MUTED));
+                                egui::ComboBox::from_id_salt("export_codec")
+                                    .width(348.0)
+                                    .selected_text(app.codec_display_label(app.export_modal.codec))
+                                    .show_ui(ui, |ui| {
+                                        for (idx, gpu) in app.available_gpu_codecs.iter().enumerate() {
+                                            let label = if idx == 0 && app.available_gpu_codecs.len() > 1
+                                            {
+                                                format!("{} {}", gpu.display_label, t.export_recommended_suffix)
+                                            } else {
+                                                gpu.display_label.clone()
+                                            };
+                                            if ui
+                                                .selectable_label(
+                                                    app.export_modal.codec == gpu.codec,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                app.export_modal.codec = gpu.codec;
+                                                app.export_modal.user_selected_cpu = false;
+                                            }
+                                        }
                                         if ui
                                             .selectable_label(
-                                                app.export_modal.codec == gpu.codec,
-                                                label,
+                                                app.export_modal.codec == ExportCodec::H264Cpu,
+                                                ExportCodec::H264Cpu.display_name(),
                                             )
                                             .clicked()
                                         {
-                                            app.export_modal.codec = gpu.codec;
-                                            app.export_modal.user_selected_cpu = false;
+                                            app.export_modal.codec = ExportCodec::H264Cpu;
+                                            app.export_modal.user_selected_cpu = true;
                                         }
-                                    }
-                                    if ui
-                                        .selectable_label(
-                                            app.export_modal.codec == ExportCodec::H264Cpu,
-                                            ExportCodec::H264Cpu.display_name(),
-                                        )
-                                        .clicked()
-                                    {
-                                        app.export_modal.codec = ExportCodec::H264Cpu;
-                                        app.export_modal.user_selected_cpu = true;
-                                    }
-                                });
-                            ui.end_row();
+                                    });
+                                ui.end_row();
+
+                                // Quality presets (hidden when Discord 20 MB cap overrides bitrate)
+                                if !app.export_modal.discord_compress_20mb {
+                                    ui.label(RichText::new(t.export_quality).size(12.0).color(TEXT_MUTED));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        for (crf_val, lbl) in [
+                                            (18u8, t.export_quality_high),
+                                            (22u8, t.export_quality_balanced),
+                                            (28u8, t.export_quality_small),
+                                        ] {
+                                            if option_pill(
+                                                ui,
+                                                lbl,
+                                                app.export_modal.crf == crf_val,
+                                            )
+                                            .clicked()
+                                            {
+                                                app.export_modal.crf = crf_val;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            }
                         });
 
-                    ui.add_space(6.0);
-                    let hw_info = if let Some(best_gpu) = app.available_gpu_codecs.first() {
-                        t.fmt_hw_detected(&best_gpu.display_label, app.cpu_threads)
-                    } else {
-                        t.fmt_hw_no_gpu(app.cpu_threads)
-                    };
-                    ui.label(RichText::new(hw_info).size(11.0).color(TEXT_MUTED));
+                    if !is_audio_only {
+                        ui.add_space(6.0);
+                        let hw_info = if let Some(best_gpu) = app.available_gpu_codecs.first() {
+                            t.fmt_hw_detected(&best_gpu.display_label, app.cpu_threads)
+                        } else {
+                            t.fmt_hw_no_gpu(app.cpu_threads)
+                        };
+                        ui.label(RichText::new(hw_info).size(11.0).color(TEXT_MUTED));
+                    }
                 });
 
-                // Card 3: Optimización para Discord
+                // Card 3: Optimización para Discord (video formats only)
+                if !is_audio_only {
                 export_card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -485,22 +598,134 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                         }
                     }
                 });
-
-                if let Some((rin, rout)) = active_range {
-                    export_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(
-                                &mut app.export_modal.export_range_only,
-                                RichText::new(t.fmt_export_range_checkbox(
-                                    &format_timecode(rin, app.project.fps),
-                                    &format_timecode(rout, app.project.fps),
-                                ))
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                            );
-                        });
-                    });
                 }
+
+                // Card 4: Export scope
+                export_card(ui, |ui| {
+                    ui.label(
+                        RichText::new(t.export_scope_label)
+                            .strong()
+                            .size(12.0)
+                            .color(ACCENT_PURPLE_LIGHT),
+                    );
+                    ui.add_space(6.0);
+
+                    let pill_clip_id = match app.export_modal.scope {
+                        ExportScope::SelectedClip { clip_id, .. } => Some(clip_id),
+                        _ => app
+                            .selected_clip_id
+                            .filter(|&id| app.project.find_clip(id).is_some()),
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        if option_pill(
+                            ui,
+                            t.export_scope_full,
+                            matches!(app.export_modal.scope, ExportScope::FullTimeline),
+                        )
+                        .clicked()
+                        {
+                            app.export_modal.scope = ExportScope::FullTimeline;
+                        }
+                        if option_pill_enabled(
+                            ui,
+                            t.export_scope_range,
+                            matches!(app.export_modal.scope, ExportScope::InOutRange),
+                            active_range.is_some(),
+                        )
+                        .on_disabled_hover_text(t.export_scope_range_empty_tip)
+                        .clicked()
+                        {
+                            app.export_modal.scope = ExportScope::InOutRange;
+                        }
+                        if option_pill_enabled(
+                            ui,
+                            t.export_scope_clip,
+                            matches!(app.export_modal.scope, ExportScope::SelectedClip { .. }),
+                            pill_clip_id.is_some(),
+                        )
+                        .clicked()
+                        {
+                            if let Some(cid) = pill_clip_id {
+                                let keep_isolated = match app.export_modal.scope {
+                                    ExportScope::SelectedClip { clip_id, isolated }
+                                        if clip_id == cid =>
+                                    {
+                                        isolated
+                                    }
+                                    _ => false,
+                                };
+                                app.export_modal.scope = ExportScope::SelectedClip {
+                                    clip_id: cid,
+                                    isolated: keep_isolated,
+                                };
+                            }
+                        }
+                    });
+
+                    match app.export_modal.scope {
+                        ExportScope::FullTimeline => {}
+                        ExportScope::InOutRange => {
+                            if let Some((rin, rout)) = active_range {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} – {}",
+                                        format_timecode(rin, app.project.fps),
+                                        format_timecode(rout, app.project.fps)
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+                        ExportScope::SelectedClip { clip_id, isolated } => {
+                            let clip_info = app
+                                .project
+                                .find_clip(clip_id)
+                                .map(|(_, c)| (c.label.clone(), c.duration_us));
+                            if let Some((clip_label, clip_dur_us)) = clip_info {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(clip_label)
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}",
+                                            format_timecode(clip_dur_us, app.project.fps)
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                                let mut iso_flag = isolated;
+                                if ui
+                                    .checkbox(
+                                        &mut iso_flag,
+                                        RichText::new(t.export_scope_isolated)
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .changed()
+                                {
+                                    app.export_modal.scope = ExportScope::SelectedClip {
+                                        clip_id,
+                                        isolated: iso_flag,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                });
             });
 
             if let Some(prev) = done_form_snapshot {
@@ -511,8 +736,10 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                     app.export_modal.height,
                     app.export_modal.fps.to_bits(),
                     app.export_modal.codec,
+                    app.export_modal.format,
+                    app.export_modal.crf,
                     app.export_modal.discord_compress_20mb,
-                    app.export_modal.export_range_only,
+                    app.export_modal.scope,
                 );
                 if current != prev {
                     app.export_modal.state = ExportState::Idle;
