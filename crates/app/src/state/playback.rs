@@ -10,36 +10,62 @@ pub fn apply_color_adjust_to_image(src: &egui::ColorImage, adj: &ColorAdjust) ->
     let brightness = c.brightness;
     let contrast = c.contrast;
     let saturation = c.saturation;
-    let do_sat = (saturation - 1.0).abs() > 1e-3;
+    let do_sat = (saturation - 1.0).abs() >= 1e-3;
+
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let v = (i as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
+        *slot = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
 
     let mut pixels = Vec::with_capacity(src.pixels.len());
-    for &px in &src.pixels {
-        let a = px.a();
-        if a == 0 {
-            pixels.push(egui::Color32::TRANSPARENT);
-            continue;
+    if !do_sat {
+        for &px in &src.pixels {
+            let a = px.a();
+            if a == 0 {
+                pixels.push(egui::Color32::TRANSPARENT);
+                continue;
+            }
+            if a == 255 {
+                pixels.push(egui::Color32::from_rgb(
+                    lut[px.r() as usize],
+                    lut[px.g() as usize],
+                    lut[px.b() as usize],
+                ));
+            } else {
+                let [ri, gi, bi, ai] = px.to_srgba_unmultiplied();
+                pixels.push(egui::Color32::from_rgba_unmultiplied(
+                    lut[ri as usize],
+                    lut[gi as usize],
+                    lut[bi as usize],
+                    ai,
+                ));
+            }
         }
-        let [ri, gi, bi, ai] = if a == 255 {
-            [px.r(), px.g(), px.b(), 255]
-        } else {
-            px.to_srgba_unmultiplied()
-        };
-        let mut r = (ri as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
-        let mut g = (gi as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
-        let mut b = (bi as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
-        if do_sat {
+    } else {
+        for &px in &src.pixels {
+            let a = px.a();
+            if a == 0 {
+                pixels.push(egui::Color32::TRANSPARENT);
+                continue;
+            }
+            let [ri, gi, bi, ai] = if a == 255 {
+                [px.r(), px.g(), px.b(), 255]
+            } else {
+                px.to_srgba_unmultiplied()
+            };
+            let r = lut[ri as usize] as f32;
+            let g = lut[gi as usize] as f32;
+            let b = lut[bi as usize] as f32;
             let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-            r = luma + (r - luma) * saturation;
-            g = luma + (g - luma) * saturation;
-            b = luma + (b - luma) * saturation;
-        }
-        let ro = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let go = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let bo = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if ai == 255 {
-            pixels.push(egui::Color32::from_rgb(ro, go, bo));
-        } else {
-            pixels.push(egui::Color32::from_rgba_unmultiplied(ro, go, bo, ai));
+            let ro = (luma + (r - luma) * saturation).clamp(0.0, 255.0).round() as u8;
+            let go = (luma + (g - luma) * saturation).clamp(0.0, 255.0).round() as u8;
+            let bo = (luma + (b - luma) * saturation).clamp(0.0, 255.0).round() as u8;
+            if ai == 255 {
+                pixels.push(egui::Color32::from_rgb(ro, go, bo));
+            } else {
+                pixels.push(egui::Color32::from_rgba_unmultiplied(ro, go, bo, ai));
+            }
         }
     }
     egui::ColorImage {
@@ -58,11 +84,15 @@ impl YuiCutApp {
         self.vu_last_tick = now;
 
         let (raw_l, raw_r) = if self.is_playing {
-            self.audio_player.levels()
+            let (lin_l, lin_r) = self.audio_player.levels();
+            (
+                yuicut_media::linear_peak_to_vu(lin_l),
+                yuicut_media::linear_peak_to_vu(lin_r),
+            )
         } else {
             (0.0, 0.0)
         };
-        let falloff = (dt * 2.4).min(1.0);
+        let falloff = (dt * 1.8).min(1.0);
 
         self.vu_level_l = if raw_l >= self.vu_level_l {
             raw_l
@@ -138,9 +168,11 @@ impl YuiCutApp {
     pub fn playback_asset(&self, asset_id: Uuid) -> Option<MediaAsset> {
         let mut asset = self.project.find_asset(asset_id)?.clone();
         if self.prefs.use_proxies && asset.kind == MediaKind::Video {
-            if let Some(proxy_path) = self.proxy_paths.get(&asset_id) {
-                if proxy_path.is_file() {
-                    asset.path = proxy_path.clone();
+            if let Some((proxy_path, w, h)) = self.proxy_paths.get(&asset_id) {
+                asset.path = proxy_path.clone();
+                if *w > 0 && *h > 0 {
+                    asset.width = *w;
+                    asset.height = *h;
                 }
             }
         }
@@ -332,6 +364,7 @@ impl YuiCutApp {
             }
         }
 
+        let mut restarted_any_video_stream = false;
         for item in &active_clips {
             if item.track_kind != TrackKind::Video {
                 continue;
@@ -342,14 +375,17 @@ impl YuiCutApp {
             if self.missing_asset_ids.contains(&asset_id) {
                 continue;
             }
-            let Some(asset) = self.playback_asset(asset_id) else {
+            let Some(asset_kind) = self.project.find_asset(asset_id).map(|a| a.kind) else {
                 continue;
             };
 
             let clip_id = item.clip.id;
             let src_time_us = item.clip.source_time_at(self.playhead_us);
 
-            if self.is_playing && asset.kind == MediaKind::Video {
+            if self.is_playing && asset_kind == MediaKind::Video {
+                let Some(asset) = self.playback_asset(asset_id) else {
+                    continue;
+                };
                 let speed = item.clip.effective_speed();
                 let color_adjust = item.clip.color_adjust;
                 let key = VideoStreamKey {
@@ -365,6 +401,7 @@ impl YuiCutApp {
                     .is_none_or(|s| s.active_key() != Some(key));
                 if needs_start {
                     self.playback_anchor = None;
+                    restarted_any_video_stream = true;
                     let remaining_us = (item.clip.timeline_end_us() - self.playhead_us).max(16_000);
                     let notify_ctx = self.egui_ctx.clone();
                     let stream = self.video_streams.entry(clip_id).or_default();
@@ -396,7 +433,7 @@ impl YuiCutApp {
 
             let color_adj = item.clip.color_adjust.clamped();
             let color_key = color_adj.cache_key();
-            let key = FrameKey::from_time_us(asset.id, src_time_us, self.preview_max_width);
+            let key = FrameKey::from_time_us(asset_id, src_time_us, self.preview_max_width);
             if self.preview_textures.get(&clip_id).is_some_and(|pt| {
                 pt.current_key() == Some(key)
                     && pt.current_color_key() == color_key
@@ -416,13 +453,30 @@ impl YuiCutApp {
                     .or_default()
                     .update_with_color(ctx, key, color_key, display_img);
             } else if self.pending_keys.insert(key) {
-                let _ = self.decode_tx.send(DecodeRequest {
-                    key,
-                    asset,
-                    time_us: src_time_us,
-                    max_width: self.preview_max_width,
-                });
+                if let Some(asset) = self.playback_asset(asset_id) {
+                    let _ = self.decode_tx.send(DecodeRequest {
+                        key,
+                        clip_id,
+                        asset,
+                        time_us: src_time_us,
+                        max_width: self.preview_max_width,
+                    });
+                } else {
+                    self.pending_keys.remove(&key);
+                }
             }
+        }
+
+        if restarted_any_video_stream && self.is_playing {
+            let audio_ctx = self.egui_ctx.clone();
+            self.audio_player.start(
+                &self.backend.ffmpeg_path,
+                &self.project,
+                self.playhead_us,
+                move || {
+                    audio_ctx.request_repaint();
+                },
+            );
         }
 
         active_clips

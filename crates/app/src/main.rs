@@ -29,7 +29,7 @@ impl eframe::App for YuiCutApp {
             if !self.allow_close_now && (self.project_dirty || self.is_export_running()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.pending_confirm = Some(crate::state::PendingConfirmAction::ExitApp);
-            } else {
+            } else if !self.pending_autosave_recovery {
                 self.remove_autosave_file();
             }
         }
@@ -38,6 +38,7 @@ impl eframe::App for YuiCutApp {
         self.handle_shortcuts_and_drops(ctx);
 
         ui::top_bar::show_top_bar(self, ctx);
+        ui::top_bar::show_ffmpeg_banner(self, ctx);
         ui::timeline::show_timeline_panel(self, ctx);
         ui::left_panel::show_left_panel(self, ctx);
 
@@ -131,6 +132,8 @@ impl YuiCutApp {
             right,
         ) = ctx.input(|i| {
             let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            let copy_ev = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let paste_ev = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
             (
                 i.key_pressed(Key::Space),
                 no_ctrl_alt && i.key_pressed(Key::J),
@@ -142,8 +145,10 @@ impl YuiCutApp {
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Z),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Y),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::S),
-                i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::C),
-                i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::V),
+                copy_ev
+                    || (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::C)),
+                paste_ev
+                    || (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::V)),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::D),
                 i.modifiers.is_none() && i.key_pressed(Key::I),
                 i.modifiers.is_none() && i.key_pressed(Key::O),

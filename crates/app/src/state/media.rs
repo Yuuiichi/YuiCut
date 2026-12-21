@@ -79,6 +79,45 @@ impl YuiCutApp {
             }
         }
 
+        let asset_clip_ids: HashSet<Uuid> = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| c.asset_id().is_some_and(|aid| relinked_ids.contains(&aid)))
+            .map(|c| c.id)
+            .collect();
+        let mut retired_preview = Vec::new();
+        self.preview_textures.retain(|clip_id, pt| {
+            let drop_it = asset_clip_ids.contains(clip_id)
+                || pt
+                    .current_key()
+                    .is_some_and(|k| relinked_ids.contains(&k.asset_id));
+            if drop_it {
+                if let Some(h) = pt.take_handle() {
+                    retired_preview.push(h);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for h in retired_preview {
+            self.retire_texture(h);
+        }
+        self.video_streams.retain(|clip_id, stream| {
+            let drop_it = asset_clip_ids.contains(clip_id)
+                || stream
+                    .active_key()
+                    .is_some_and(|k| relinked_ids.contains(&k.asset_id));
+            if drop_it {
+                stream.stop();
+                false
+            } else {
+                true
+            }
+        });
+
         for id in &relinked_ids {
             self.missing_asset_ids.remove(id);
             self.proxy_paths.remove(id);
@@ -97,8 +136,6 @@ impl YuiCutApp {
             }
             self.audio_waveforms.remove(id);
             self.analyzed_asset_ids.remove(id);
-            self.proxy_paths.remove(id);
-            self.proxy_generating.remove(id);
             self.frame_cache.remove_asset(*id);
             if let Some(asset) = self.project.find_asset(*id).cloned() {
                 self.queue_thumbnail(asset);
@@ -113,7 +150,10 @@ impl YuiCutApp {
     }
 
     pub fn queue_thumbnail(&self, asset: MediaAsset) {
-        let _ = self.import_job_tx.send(ImportJob::ThumbOnly(asset));
+        let _ = self.import_job_tx.send(ImportJob::ThumbOnly {
+            asset,
+            project_gen: self.project_gen,
+        });
     }
 
     pub fn ensure_asset_analyzed(&mut self, asset_id: Uuid) {
@@ -146,7 +186,14 @@ impl YuiCutApp {
             if path.is_dir() {
                 continue;
             }
-            if self.import_job_tx.send(ImportJob::ProbeAndThumb(path)).is_ok() {
+            if self
+                .import_job_tx
+                .send(ImportJob::ProbeAndThumb {
+                    path,
+                    project_gen: self.project_gen,
+                })
+                .is_ok()
+            {
                 queued += 1;
             }
         }
@@ -228,6 +275,19 @@ impl YuiCutApp {
         if asset_ids.is_empty() {
             return;
         }
+        let has_any = self
+            .project
+            .assets
+            .iter()
+            .any(|a| asset_ids.contains(&a.id))
+            || self.project.tracks.iter().any(|t| {
+                t.clips
+                    .iter()
+                    .any(|c| c.asset_id().is_some_and(|id| asset_ids.contains(&id)))
+            });
+        if !has_any {
+            return;
+        }
         self.push_undo_snapshot();
 
         let affected_tracks: Vec<usize> = self
@@ -267,36 +327,44 @@ impl YuiCutApp {
             self.frame_cache.remove_asset(*id);
         }
 
+        self.clipboard_clips
+            .retain(|(_, c)| c.asset_id().is_none_or(|id| !asset_ids.contains(&id)));
+
         self.pending_keys.retain(|k| !asset_ids.contains(&k.asset_id));
         let mut retired = Vec::new();
-        self.preview_textures.retain(|_, pt| {
-            let drop_it = pt
-                .current_key()
-                .is_some_and(|k| asset_ids.contains(&k.asset_id))
-                || self.project.total_duration_us() == 0;
-            if drop_it {
-                if let Some(h) = pt.take_handle() {
-                    retired.push(h);
+        {
+            let proj = &self.project;
+            self.preview_textures.retain(|clip_id, pt| {
+                let drop_it = proj.find_clip(*clip_id).is_none()
+                    || pt
+                        .current_key()
+                        .is_some_and(|k| asset_ids.contains(&k.asset_id))
+                    || proj.total_duration_us() == 0;
+                if drop_it {
+                    if let Some(h) = pt.take_handle() {
+                        retired.push(h);
+                    }
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
-            }
-        });
+            });
+            self.video_streams.retain(|clip_id, stream| {
+                let drop_it = proj.find_clip(*clip_id).is_none()
+                    || stream
+                        .active_key()
+                        .is_some_and(|k| asset_ids.contains(&k.asset_id));
+                if drop_it {
+                    stream.stop();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         for h in retired {
             self.retire_texture(h);
         }
-        self.video_streams.retain(|_, stream| {
-            let drop_it = stream
-                .active_key()
-                .is_some_and(|k| asset_ids.contains(&k.asset_id));
-            if drop_it {
-                stream.stop();
-                false
-            } else {
-                true
-            }
-        });
 
         self.selected_media_ids.retain(|id| !asset_ids.contains(id));
         if let Some(last) = self.media_last_selected_id {
@@ -385,13 +453,19 @@ impl YuiCutApp {
             || self
                 .proxy_paths
                 .get(&asset_id)
-                .is_some_and(|p| p.is_file())
+                .is_some_and(|(p, _, _)| p.is_file())
         {
             return;
         }
         let dst_path = self.proxies_dir.join(format!("{asset_id}.mp4"));
         if dst_path.is_file() {
-            self.proxy_paths.insert(asset_id, dst_path);
+            let (width, height) = self
+                .backend
+                .probe_asset(&dst_path)
+                .map(|a| (a.width, a.height))
+                .unwrap_or((0, 0));
+            self.proxy_paths
+                .insert(asset_id, (dst_path, width, height));
             if self.prefs.use_proxies {
                 self.invalidate_asset_preview_cache(asset_id);
             }
@@ -402,6 +476,8 @@ impl YuiCutApp {
             asset_id,
             src_path: asset.path,
             dst_path,
+            proxy_cache_gen: self.proxy_cache_gen,
+            project_gen: self.project_gen,
         });
     }
 
@@ -411,7 +487,13 @@ impl YuiCutApp {
             if asset.kind == MediaKind::Video {
                 let candidate = self.proxies_dir.join(format!("{}.mp4", asset.id));
                 if candidate.is_file() {
-                    self.proxy_paths.insert(asset.id, candidate);
+                    let (width, height) = self
+                        .backend
+                        .probe_asset(&candidate)
+                        .map(|a| (a.width, a.height))
+                        .unwrap_or((0, 0));
+                    self.proxy_paths
+                        .insert(asset.id, (candidate, width, height));
                 }
             }
         }
@@ -420,10 +502,35 @@ impl YuiCutApp {
     pub fn invalidate_asset_preview_cache(&mut self, asset_id: Uuid) {
         self.frame_cache.remove_asset(asset_id);
         self.pending_keys.retain(|k| k.asset_id != asset_id);
-        self.video_streams.retain(|_, stream| {
-            let drop_it = stream
-                .active_key()
-                .is_some_and(|k| k.asset_id == asset_id);
+        let asset_clip_ids: HashSet<Uuid> = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| c.asset_id() == Some(asset_id))
+            .map(|c| c.id)
+            .collect();
+        let mut retired = Vec::new();
+        self.preview_textures.retain(|clip_id, pt| {
+            let drop_it = asset_clip_ids.contains(clip_id)
+                || pt.current_key().is_some_and(|k| k.asset_id == asset_id);
+            if drop_it {
+                if let Some(h) = pt.take_handle() {
+                    retired.push(h);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for h in retired {
+            self.retire_texture(h);
+        }
+        self.video_streams.retain(|clip_id, stream| {
+            let drop_it = asset_clip_ids.contains(clip_id)
+                || stream
+                    .active_key()
+                    .is_some_and(|k| k.asset_id == asset_id);
             if drop_it {
                 stream.stop();
                 false
@@ -432,7 +539,7 @@ impl YuiCutApp {
             }
         });
         if self.is_playing {
-            self.start_video_streams_at_playhead();
+            self.restart_audio_from_playhead();
         }
     }
 
@@ -447,14 +554,19 @@ impl YuiCutApp {
         for id in video_ids {
             self.frame_cache.remove_asset(id);
         }
-        self.pending_keys.clear();
+        self.clear_preview_textures();
         self.stop_all_video_streams();
         if self.is_playing {
-            self.start_video_streams_at_playhead();
+            self.restart_audio_from_playhead();
         }
     }
 
     pub fn clear_proxy_cache(&mut self) {
+        self.proxy_cache_gen = self.proxy_cache_gen.wrapping_add(1);
+        self.proxy_paths.clear();
+        self.proxy_generating.clear();
+        self.stop_all_video_streams();
+        self.clear_preview_textures();
         if let Ok(entries) = std::fs::read_dir(&self.proxies_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -467,7 +579,6 @@ impl YuiCutApp {
                 }
             }
         }
-        self.proxy_paths.clear();
         self.invalidate_all_video_preview_caches();
     }
 }

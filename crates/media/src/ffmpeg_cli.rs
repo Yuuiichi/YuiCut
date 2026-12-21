@@ -36,19 +36,32 @@ pub struct FfmpegCliBackend {
 }
 
 impl FfmpegCliBackend {
-    pub fn discover() -> Self {
+    pub fn discover_fast() -> Self {
         let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
 
         let ffmpeg_path = find_binary(ffmpeg_name);
         let ffprobe_path = find_binary(ffprobe_name);
 
-        let available_gpu_codecs = detect_available_gpu_codecs(&ffmpeg_path);
         Self {
             ffmpeg_path,
             ffprobe_path,
-            available_gpu_codecs,
+            available_gpu_codecs: Vec::new(),
         }
+    }
+
+    pub fn detect_gpu_codecs(&self) -> Vec<DetectedGpuCodec> {
+        detect_available_gpu_codecs(&self.ffmpeg_path)
+    }
+
+    pub fn with_detected_gpu_codecs(&self) -> Self {
+        let mut backend = self.clone();
+        backend.available_gpu_codecs = self.detect_gpu_codecs();
+        backend
+    }
+
+    pub fn discover() -> Self {
+        Self::discover_fast().with_detected_gpu_codecs()
     }
 
     fn run_ffprobe(&self, path: &Path, fast_probe: bool) -> Result<FfprobeOutput> {
@@ -289,6 +302,16 @@ struct FfprobeOutput {
 }
 
 #[derive(Debug, Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeTags {
+    rotate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     width: Option<u32>,
@@ -296,6 +319,9 @@ struct FfprobeStream {
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     duration: Option<String>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+    tags: Option<FfprobeTags>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,27 +329,113 @@ struct FfprobeFormat {
     duration: Option<String>,
 }
 
+fn parse_positive_f64(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn stream_rotation_deg(stream: &FfprobeStream) -> Option<f64> {
+    stream
+        .side_data_list
+        .iter()
+        .find_map(|sd| sd.rotation.filter(|v| v.is_finite()))
+        .or_else(|| {
+            stream
+                .tags
+                .as_ref()
+                .and_then(|t| t.rotate.as_deref())
+                .and_then(|r| r.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        })
+}
+
+fn rotation_swaps_dimensions(rotation_deg: f64) -> bool {
+    ((rotation_deg.round() as i32).rem_euclid(180)) == 90
+}
+
 fn parse_fps(raw: Option<&str>) -> Option<f64> {
-    let s = raw?;
-    if let Some((num, den)) = s.split_once('/') {
-        let n: f64 = num.parse().ok()?;
-        let d: f64 = den.parse().ok()?;
+    let s = raw?.trim();
+    let fps = if let Some((num, den)) = s.split_once('/') {
+        let n: f64 = num.trim().parse().ok()?;
+        let d: f64 = den.trim().parse().ok()?;
         if d > 0.0 && n > 0.0 {
-            return Some(n / d);
+            n / d
+        } else {
+            return None;
         }
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    (fps.is_finite() && (1.0..=240.0).contains(&fps)).then_some(fps)
+}
+
+fn extract_probe_metadata(parsed: &FfprobeOutput, is_image: bool) -> (bool, bool, f64, u32, u32, f64) {
+    let video_stream = parsed
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("video"));
+    let audio_stream = parsed
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("audio"));
+
+    let has_video = video_stream.is_some();
+    let has_audio = audio_stream.is_some();
+
+    let dur_secs = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(parse_positive_f64)
+        .or_else(|| {
+            video_stream
+                .and_then(|s| s.duration.as_deref())
+                .and_then(parse_positive_f64)
+        })
+        .or_else(|| {
+            audio_stream
+                .and_then(|s| s.duration.as_deref())
+                .and_then(parse_positive_f64)
+        })
+        .unwrap_or(if is_image { 5.0 } else { 1.0 });
+
+    let mut width = video_stream.and_then(|s| s.width).unwrap_or(1920);
+    let mut height = video_stream.and_then(|s| s.height).unwrap_or(1080);
+    if video_stream
+        .and_then(stream_rotation_deg)
+        .is_some_and(rotation_swaps_dimensions)
+    {
+        std::mem::swap(&mut width, &mut height);
     }
-    s.parse::<f64>().ok().filter(|v| *v > 0.0)
+
+    let fps = video_stream
+        .and_then(|s| {
+            parse_fps(s.avg_frame_rate.as_deref()).or_else(|| parse_fps(s.r_frame_rate.as_deref()))
+        })
+        .unwrap_or(30.0);
+
+    (has_video, has_audio, dur_secs, width, height, fps)
 }
 
 impl MediaBackend for FfmpegCliBackend {
     fn is_available(&self) -> bool {
-        hidden_command(&self.ffmpeg_path)
+        let ffmpeg_ok = hidden_command(&self.ffmpeg_path)
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let ffprobe_ok = hidden_command(&self.ffprobe_path)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        ffmpeg_ok && ffprobe_ok
     }
 
     fn supports_nvenc(&self) -> bool {
@@ -348,24 +460,15 @@ impl MediaBackend for FfmpegCliBackend {
             }
         }
 
-        let video_stream = parsed
-            .streams
-            .iter()
-            .find(|s| s.codec_type.as_deref() == Some("video"));
-        let audio_stream = parsed
-            .streams
-            .iter()
-            .find(|s| s.codec_type.as_deref() == Some("audio"));
-
-        let has_video = video_stream.is_some();
-        let has_audio = audio_stream.is_some();
-
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
         let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp");
+
+        let (has_video, has_audio, dur_secs, width, height, fps) =
+            extract_probe_metadata(&parsed, is_image);
 
         let kind = if is_image {
             MediaKind::Image
@@ -374,26 +477,6 @@ impl MediaBackend for FfmpegCliBackend {
         } else {
             MediaKind::Audio
         };
-
-        let dur_secs = parsed
-            .format
-            .as_ref()
-            .and_then(|f| f.duration.as_deref())
-            .and_then(|d| d.parse::<f64>().ok())
-            .or_else(|| {
-                video_stream
-                    .and_then(|s| s.duration.as_deref())
-                    .and_then(|d| d.parse::<f64>().ok())
-            })
-            .unwrap_or(if is_image { 5.0 } else { 1.0 });
-
-        let width = video_stream.and_then(|s| s.width).unwrap_or(1920);
-        let height = video_stream.and_then(|s| s.height).unwrap_or(1080);
-        let fps = video_stream
-            .and_then(|s| {
-                parse_fps(s.avg_frame_rate.as_deref()).or_else(|| parse_fps(s.r_frame_rate.as_deref()))
-            })
-            .unwrap_or(30.0);
 
         let name = path
             .file_name()
@@ -576,8 +659,8 @@ impl MediaBackend for FfmpegCliBackend {
                         break;
                     }
                     Err(e) => {
+                        cleanup_export_artifacts(&settings.output_path, None);
                         if cancel.is_cancelled() || e.to_string().contains(EXPORT_CANCELLED_ERR) {
-                            cleanup_export_artifacts(&settings.output_path, None);
                             return Err(anyhow!(EXPORT_CANCELLED_ERR));
                         }
                         last_err = Some(e);
@@ -609,8 +692,8 @@ impl MediaBackend for FfmpegCliBackend {
                 &cancel,
                 on_progress.as_ref(),
             ) {
+                cleanup_export_artifacts(&settings.output_path, None);
                 if cancel.is_cancelled() || e.to_string().contains(EXPORT_CANCELLED_ERR) {
-                    cleanup_export_artifacts(&settings.output_path, None);
                     return Err(anyhow!(EXPORT_CANCELLED_ERR));
                 }
                 return Err(e);
@@ -866,7 +949,7 @@ fn run_ffmpeg_export_pass(
                     fraction: frac_max.clamp(0.0, 0.99),
                     current_us: total_us,
                     total_us,
-                    status: "Finalizing MP4 file...".into(),
+                    status: "Finalizing output file...".into(),
                 });
             }
         }
@@ -907,7 +990,7 @@ pub fn generate_video_proxy(ffmpeg_path: &Path, src_path: &Path, dst_path: &Path
         .arg(src_path)
         .args([
             "-vf",
-            "scale=1280:-2:flags=fast_bilinear",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "libx264",
             "-preset",
@@ -951,4 +1034,87 @@ pub fn generate_video_proxy(ffmpeg_path: &Path, src_path: &Path, dst_path: &Path
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_stream(
+        side_data_rotation: Option<f64>,
+        tag_rotate: Option<&str>,
+    ) -> FfprobeStream {
+        FfprobeStream {
+            codec_type: Some("video".into()),
+            width: Some(1920),
+            height: Some(1080),
+            r_frame_rate: Some("30/1".into()),
+            avg_frame_rate: Some("30/1".into()),
+            duration: None,
+            side_data_list: side_data_rotation
+                .map(|r| vec![FfprobeSideData { rotation: Some(r) }])
+                .unwrap_or_default(),
+            tags: tag_rotate.map(|r| FfprobeTags {
+                rotate: Some(r.into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn test_probe_rotation_swaps_dimensions() {
+        for (sd, tag, expected) in [
+            (Some(-90.0), None, (1080, 1920)),
+            (Some(270.0), None, (1080, 1920)),
+            (Some(180.0), None, (1920, 1080)),
+            (None, Some("90"), (1080, 1920)),
+            (None, Some("-270"), (1080, 1920)),
+        ] {
+            let parsed = FfprobeOutput {
+                streams: vec![video_stream(sd, tag)],
+                format: None,
+            };
+            let (_, _, _, w, h, _) = extract_probe_metadata(&parsed, false);
+            assert_eq!(
+                (w, h),
+                expected,
+                "rotation side_data={sd:?} tag={tag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_fps_rejects_out_of_range() {
+        assert_eq!(parse_fps(Some("1000/1")), None);
+        assert_eq!(parse_fps(Some("0/0")), None);
+        assert_eq!(parse_fps(Some("0.5")), None);
+
+        let ntsc = parse_fps(Some("30000/1001")).expect("30000/1001 should be Some");
+        assert!((ntsc - (30000.0 / 1001.0)).abs() < 1e-6);
+        assert_eq!(parse_fps(Some("60/1")), Some(60.0));
+        assert_eq!(parse_fps(Some("240/1")), Some(240.0));
+    }
+
+    #[test]
+    fn test_probe_duration_falls_back_to_audio_stream() {
+        let parsed = FfprobeOutput {
+            streams: vec![
+                video_stream(None, None),
+                FfprobeStream {
+                    codec_type: Some("audio".into()),
+                    width: None,
+                    height: None,
+                    r_frame_rate: None,
+                    avg_frame_rate: None,
+                    duration: Some("12.5".into()),
+                    side_data_list: Vec::new(),
+                    tags: None,
+                },
+            ],
+            format: Some(FfprobeFormat { duration: None }),
+        };
+        let (has_video, has_audio, dur_secs, _, _, _) = extract_probe_metadata(&parsed, false);
+        assert!(has_video);
+        assert!(has_audio);
+        assert_eq!(dur_secs, 12.5);
+    }
 }

@@ -230,15 +230,19 @@ impl YuiCutApp {
     }
 
     pub fn reset_to_new_project(&mut self) {
+        self.project_gen = self.project_gen.wrapping_add(1);
         self.stop_playback();
         self.history = HistoryStack::new(100);
         let untitled = self.t().untitled_project;
         self.project = Project::new_default(untitled);
         self.project_path = None;
         self.clear_clip_selection();
+        self.clipboard_clips.clear();
         self.context_clip_id = None;
+        self.context_marker_id = None;
         self.inspector_edit_session = None;
         self.playhead_us = 0;
+        self.frame_cache.clear();
         self.retire_all_media_textures();
         self.missing_asset_ids.clear();
         self.proxy_paths.clear();
@@ -247,14 +251,29 @@ impl YuiCutApp {
         self.media_last_selected_id = None;
         self.media_marquee = None;
         self.pending_imports = 0;
+        self.drag = TimelineDrag::None;
+        self.snap_guide_us = None;
+        self.dragging_asset_id = None;
         self.preview_text_drag = None;
         self.preview_clip_drag = None;
         self.editing_preview_text = None;
+        if !self.is_export_running() {
+            self.export_modal.open = false;
+            self.export_modal.video_title = untitled.into();
+            self.export_modal.output_dir.clear();
+            self.export_modal.active_export_path = None;
+            self.export_modal.width = self.project.width;
+            self.export_modal.height = self.project.height;
+            self.export_modal.fps = self.project.fps;
+            self.export_modal.scope = ExportScope::FullTimeline;
+            self.export_modal.state = ExportState::Idle;
+        }
         self.mark_clean();
         self.remove_autosave_file();
     }
 
     pub fn load_project_into_state(&mut self, mut proj: Project, path: Option<PathBuf>) {
+        self.project_gen = self.project_gen.wrapping_add(1);
         for asset in &mut proj.assets {
             if asset.modified_at_secs.is_none() && asset.path.exists() {
                 asset.modified_at_secs = std::fs::metadata(&asset.path)
@@ -265,6 +284,7 @@ impl YuiCutApp {
             }
         }
         self.stop_playback();
+        self.frame_cache.clear();
         self.retire_all_media_textures();
         self.history = HistoryStack::new(100);
         self.selected_media_ids.clear();
@@ -272,6 +292,7 @@ impl YuiCutApp {
         self.media_marquee = None;
         self.pending_imports = 0;
         self.inspector_edit_session = None;
+        self.clipboard_clips.clear();
         self.project = proj;
         self.proxy_generating.clear();
         self.refresh_existing_proxies();
@@ -290,10 +311,26 @@ impl YuiCutApp {
         self.project_path = path;
         self.clear_clip_selection();
         self.context_clip_id = None;
+        self.context_marker_id = None;
+        self.drag = TimelineDrag::None;
+        self.snap_guide_us = None;
+        self.dragging_asset_id = None;
         self.preview_text_drag = None;
         self.preview_clip_drag = None;
         self.editing_preview_text = None;
         self.playhead_us = 0;
+        if !self.is_export_running() {
+            self.export_modal.open = false;
+            self.export_modal.video_title = self.project.name.clone();
+            self.export_modal.output_dir.clear();
+            self.export_modal.active_export_path = None;
+            self.export_modal.width = self.project.width;
+            self.export_modal.height = self.project.height;
+            self.export_modal.fps = self.project.fps;
+            self.export_modal.scope = ExportScope::FullTimeline;
+            self.export_modal.state = ExportState::Idle;
+        }
         self.mark_clean();
+        self.remove_autosave_file();
     }
 }

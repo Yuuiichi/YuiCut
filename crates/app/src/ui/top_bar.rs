@@ -300,35 +300,39 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                         .on_hover_text(t.export_btn_tip)
                         .clicked()
                     {
-                        app.stop_playback();
-                        app.sync_project_specs_from_timeline();
-                        let base_w = app.project.width;
-                        let base_h = app.project.height;
-                        let base_fps = app.project.fps;
-                        app.export_modal.open = true;
-                        if app.export_modal.video_title.trim().is_empty() {
-                            app.export_modal.video_title = app.project.name.clone();
-                        }
-                        if app.export_modal.output_dir.trim().is_empty() {
-                            if let Some(dir) = app
-                                .project
-                                .assets
-                                .first()
-                                .and_then(|a| a.path.parent())
-                                .filter(|p| !p.as_os_str().is_empty())
-                            {
-                                app.export_modal.output_dir = dir.to_string_lossy().into_owned();
-                            }
-                        }
-                        app.export_modal.width = base_w;
-                        app.export_modal.height = base_h;
-                        app.export_modal.fps = base_fps;
-                        app.export_modal.scope = if app.project.resolved_export_range().is_some() {
-                            ExportScope::InOutRange
+                        if app.is_export_running() {
+                            app.export_modal.open = true;
                         } else {
-                            ExportScope::FullTimeline
-                        };
-                        if !matches!(app.export_modal.state, ExportState::Running { .. }) {
+                            app.stop_playback();
+                            app.sync_project_specs_from_timeline();
+                            let base_w = app.project.width;
+                            let base_h = app.project.height;
+                            let base_fps = app.project.fps;
+                            app.export_modal.open = true;
+                            if app.export_modal.video_title.trim().is_empty() {
+                                app.export_modal.video_title = app.project.name.clone();
+                            }
+                            if app.export_modal.output_dir.trim().is_empty() {
+                                if let Some(dir) = app
+                                    .project
+                                    .assets
+                                    .first()
+                                    .and_then(|a| a.path.parent())
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                {
+                                    app.export_modal.output_dir =
+                                        dir.to_string_lossy().into_owned();
+                                }
+                            }
+                            app.export_modal.width = base_w;
+                            app.export_modal.height = base_h;
+                            app.export_modal.fps = base_fps;
+                            app.export_modal.scope = if app.project.resolved_export_range().is_some()
+                            {
+                                ExportScope::InOutRange
+                            } else {
+                                ExportScope::FullTimeline
+                            };
                             app.export_modal.state = ExportState::Idle;
                             if !app.export_modal.user_selected_cpu {
                                 if let Some(best_gpu) = app.available_gpu_codecs.first() {
@@ -340,6 +344,68 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                 });
             });
         });
+}
+
+pub fn show_ffmpeg_banner(app: &mut YuiCutApp, ctx: &Context) {
+    if app.startup_probing || app.ffmpeg_ready {
+        return;
+    }
+
+    let t = app.t();
+    let msg = t.ffmpeg_missing_banner;
+    let recheck_label = t.ffmpeg_recheck_btn;
+    let mut recheck = false;
+
+    let resp = TopBottomPanel::top("yuicut_ffmpeg_banner")
+        .frame(
+            Frame::NONE
+                .fill(Color32::from_rgb(48, 32, 16))
+                .inner_margin(Margin::symmetric(12, 6)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(recheck_label)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(253, 224, 130)),
+                            )
+                            .fill(Color32::from_rgb(84, 52, 20))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(egui::vec2(0.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        recheck = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(253, 224, 130)),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+        });
+
+    let rect = resp.response.rect;
+    let painter = ctx.layer_painter(resp.response.layer_id);
+    let y = rect.bottom() - 0.5;
+    painter.line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)),
+    );
+
+    if recheck {
+        app.recheck_ffmpeg();
+    }
 }
 
 pub fn save_current_project(app: &mut YuiCutApp, force_dialog: bool) -> bool {
@@ -400,6 +466,10 @@ pub fn show_unsaved_confirm_modal(app: &mut YuiCutApp, ctx: &Context) {
 
     let t = app.t();
     let exporting = app.is_export_running();
+    if !exporting && !app.project_dirty {
+        app.pending_confirm = None;
+        return;
+    }
     let title = match &action {
         PendingConfirmAction::NewProject => t.confirm_new_title,
         PendingConfirmAction::OpenProject | PendingConfirmAction::OpenRecent(_) => {

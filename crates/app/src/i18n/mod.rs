@@ -65,6 +65,8 @@ pub struct Strings {
     pub canvas_preset_9_16: &'static str,
     pub canvas_preset_1_1: &'static str,
     pub canvas_preset_tip: &'static str,
+    pub ffmpeg_missing_banner: &'static str,
+    pub ffmpeg_recheck_btn: &'static str,
 
     // Unsaved & autosave modals
     pub confirm_new_title: &'static str,
@@ -122,6 +124,8 @@ pub struct Strings {
     pub media_delete_one: &'static str,
     pub media_in_timeline_tip: &'static str,
     pub media_default_tip: &'static str,
+    pub media_loading_sub: &'static str,
+    pub media_empty_zone_tip: &'static str,
 
     // Titles tab
     pub titles_header: &'static str,
@@ -205,9 +209,17 @@ pub struct Strings {
     pub insp_transition_dip_to_black: &'static str,
     pub insp_transition_duration: &'static str,
     pub insp_transition_tip: &'static str,
+    pub insp_swatch_white: &'static str,
+    pub insp_swatch_yellow: &'static str,
+    pub insp_swatch_purple: &'static str,
+    pub insp_swatch_cyan: &'static str,
+    pub insp_swatch_black: &'static str,
 
     // Preview panel
     pub preview_empty_sub: &'static str,
+    pub preview_empty_title: &'static str,
+    pub preview_step_back_tip: &'static str,
+    pub preview_step_forward_tip: &'static str,
     pub preview_res_orig: &'static str,
     pub preview_res_480: &'static str,
     pub preview_res_640: &'static str,
@@ -232,6 +244,7 @@ pub struct Strings {
     // Timeline
     pub tl_split_btn: &'static str,
     pub tl_split_tip: &'static str,
+    pub tl_split_pill_tip: &'static str,
     pub tl_delete_btn: &'static str,
     pub tl_delete_tip: &'static str,
     pub tl_text_btn: &'static str,
@@ -293,7 +306,12 @@ pub struct Strings {
 
     // Export modal & errors
     pub export_title: &'static str,
+    pub export_title_hevc: &'static str,
+    pub export_title_mp3: &'static str,
+    pub export_title_wav: &'static str,
     pub export_untitled_file: &'static str,
+    pub export_untitled_file_mp3: &'static str,
+    pub export_untitled_file_wav: &'static str,
     pub export_output_card: &'static str,
     pub export_video_title_label: &'static str,
     pub export_video_title_hint: &'static str,
@@ -322,6 +340,7 @@ pub struct Strings {
     pub export_cancelled_msg: &'static str,
     pub export_gpu_failed_title: &'static str,
     pub export_gpu_ask_cpu: &'static str,
+    pub export_gpu_ask_cpu_hevc: &'static str,
     pub export_confirm_cpu: &'static str,
     pub export_error_title: &'static str,
     pub export_open_folder: &'static str,
@@ -363,6 +382,10 @@ pub struct Strings {
     pub help_sc_save: &'static str,
     pub help_sc_prefs: &'static str,
     pub help_sc_help: &'static str,
+    pub help_key_space: &'static str,
+    pub help_key_left_right: &'static str,
+    pub help_key_home_end: &'static str,
+    pub help_key_del: &'static str,
 }
 
 impl Strings {
@@ -381,6 +404,13 @@ impl Strings {
         match self.tab_media {
             "Media" => format!("Loading {count}..."),
             _ => format!("Cargando {count}..."),
+        }
+    }
+
+    pub fn fmt_loading_files(&self, count: usize) -> String {
+        match self.tab_media {
+            "Media" => format!("Loading {count} file(s)..."),
+            _ => format!("Cargando {count} archivo(s)..."),
         }
     }
 

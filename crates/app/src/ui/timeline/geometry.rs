@@ -307,9 +307,22 @@ pub(super) fn hit_test_clip(
                 Rect::from_min_max(Pos2::new(x0, y0 + 3.0), Pos2::new(x1, y1 - 3.0));
             let fade_band = clip_fade_band_rect(clip_rect, track.kind, track.collapsed);
             if fade_band.width() >= 28.0 && fade_band.height() >= 14.0 {
-                if fade_in_handle_rect(fade_band, clip.fade_in_us, px_per_us)
-                    .expand(3.0)
-                    .contains(pos)
+                let has_incoming_xfade = clip
+                    .transition_in
+                    .filter(|t| t.kind == yuicut_core::TransitionKind::Crossfade)
+                    .and_then(|_| {
+                        yuicut_core::find_previous_adjacent_or_overlapping_clip(track, clip.id)
+                    })
+                    .is_some_and(|pi| {
+                        let ov_end = track.clips[pi]
+                            .timeline_end_us()
+                            .min(clip.timeline_end_us());
+                        ov_end > clip.timeline_start_us
+                    });
+                if !has_incoming_xfade
+                    && fade_in_handle_rect(fade_band, clip.fade_in_us, px_per_us)
+                        .expand(3.0)
+                        .contains(pos)
                 {
                     return Some((clip.id, HitKind::FadeIn));
                 }

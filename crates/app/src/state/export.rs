@@ -45,6 +45,10 @@ impl YuiCutApp {
     }
 
     pub fn open_export_modal_for_clip(&mut self, clip_id: Uuid) {
+        if self.is_export_running() {
+            self.export_modal.open = true;
+            return;
+        }
         let Some((_, clip)) = self.project.find_clip(clip_id) else {
             return;
         };
@@ -98,6 +102,7 @@ impl YuiCutApp {
     }
 
     pub fn start_export(&mut self) {
+        self.finish_startup_probe_blocking();
         let t = self.t();
         if !self.ffmpeg_ready {
             self.export_modal.state = ExportState::Error(t.export_err_no_ffmpeg.into());
@@ -211,6 +216,7 @@ impl YuiCutApp {
         };
 
         let export_ctx = self.egui_ctx.clone();
+        let done_label = t.export_done_title;
         thread::spawn(move || {
             let tx_prog = tx.clone();
             let prog_ctx = export_ctx.clone();
@@ -229,7 +235,7 @@ impl YuiCutApp {
                         fraction: 1.0,
                         current_us: project_clone.total_duration_us(),
                         total_us: project_clone.total_duration_us(),
-                        status: format!("Completado: {}", out_path.display()),
+                        status: format!("{done_label}: {}", out_path.display()),
                     }));
                 }
                 Err(e) => {
@@ -247,6 +253,7 @@ impl YuiCutApp {
     }
 
     pub fn export_snapshot_to(&mut self, output_path: PathBuf) -> Result<(), String> {
+        self.finish_startup_probe_blocking();
         if !self.ffmpeg_ready {
             return Err(self.t().export_err_no_ffmpeg.into());
         }

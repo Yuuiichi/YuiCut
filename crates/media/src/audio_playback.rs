@@ -29,7 +29,7 @@ fn apply_pcm_gain(buf: &mut [u8], gain: f32) {
 fn compute_stereo_peaks(buf: &[u8]) -> (f32, f32) {
     let mut max_l: u32 = 0;
     let mut max_r: u32 = 0;
-    for frame in buf.chunks_exact(4) {
+    for frame in buf.as_chunks::<4>().0 {
         let l = i16::from_le_bytes([frame[0], frame[1]]).unsigned_abs() as u32;
         let r = i16::from_le_bytes([frame[2], frame[3]]).unsigned_abs() as u32;
         if l > max_l {
@@ -43,6 +43,16 @@ fn compute_stereo_peaks(buf: &[u8]) -> (f32, f32) {
         (max_l as f32 / 32768.0).min(1.0),
         (max_r as f32 / 32768.0).min(1.0),
     )
+}
+
+/// Converts a linear peak amplitude (`0.0..=1.0`) to a logarithmic dBFS VU ratio
+/// (`0.0..=1.0`) mapped from `-48.0 dB` (`0.0`) to `0.0 dB` (`1.0`).
+pub fn linear_peak_to_vu(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 1e-4 {
+        0.0
+    } else {
+        ((20.0 * peak.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+    }
 }
 
 /// Streams real-time timeline audio decoded by FFmpeg to the system audio output.
@@ -612,5 +622,21 @@ mod tests {
         let (pl, pr) = compute_stereo_peaks(&buf);
         assert!((pl - 1.0).abs() < 1e-4);
         assert!((pr - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_linear_peak_to_vu_dbfs_scale() {
+        assert_eq!(linear_peak_to_vu(0.0), 0.0);
+        assert_eq!(linear_peak_to_vu(1e-4), 0.0);
+        assert_eq!(linear_peak_to_vu(-0.5), 0.0);
+        assert_eq!(linear_peak_to_vu(f32::NAN), 0.0);
+
+        assert!((linear_peak_to_vu(1.0) - 1.0).abs() < 1e-4);
+        assert!((linear_peak_to_vu(0.5) - 0.875).abs() < 1e-3);
+        assert!((linear_peak_to_vu(0.25) - 0.75).abs() < 1e-3);
+        assert!((linear_peak_to_vu(0.01) - (1.0 / 6.0)).abs() < 1e-3);
+
+        let floor_48db = 10.0_f32.powf(-48.0 / 20.0);
+        assert!(linear_peak_to_vu(floor_48db).abs() < 1e-4);
     }
 }

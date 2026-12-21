@@ -22,12 +22,21 @@ fn format_fps_label(fps: f64) -> String {
     }
 }
 
+fn format_codec_label_for_format(raw: &str, format: ExportFormat) -> String {
+    if format == ExportFormat::Mp4Hevc {
+        raw.replace("H.264", "H.265 / HEVC")
+            .replace("libx264", "libx265")
+    } else {
+        raw.to_string()
+    }
+}
+
 fn export_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(11))
+        .inner_margin(Margin::same(9))
         .show(ui, |ui| {
             ui.set_width((ui.available_width()).min(MODAL_WIDTH));
             add_contents(ui);
@@ -112,18 +121,25 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
     let t = app.t();
     let mut is_open = app.export_modal.open;
     let is_running = matches!(app.export_modal.state, ExportState::Running { .. });
-    let is_asking_cpu = matches!(
+    let mut is_asking_cpu = matches!(
         app.export_modal.state,
         ExportState::GpuUnavailableAskCpu { .. }
     );
     let mut confirm_cpu = false;
     let mut cancel_cpu_prompt = false;
 
-    Window::new(t.export_title)
+    let modal_title = match app.export_modal.format {
+        ExportFormat::AudioMp3 => t.export_title_mp3,
+        ExportFormat::AudioWav => t.export_title_wav,
+        ExportFormat::Mp4Hevc => t.export_title_hevc,
+        ExportFormat::Mp4H264 => t.export_title,
+    };
+
+    Window::new(modal_title)
         .id(egui::Id::new("yuicut_export_modal"))
         .open(&mut is_open)
         .collapsible(false)
-        .resizable(false)
+        .auto_sized()
         .movable(true)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.screen_rect().center())
@@ -132,14 +148,13 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                 .fill(BG_PANEL)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(14)),
+                .inner_margin(Margin::same(12)),
         )
         .min_width(MODAL_WIDTH)
         .max_width(MODAL_WIDTH)
-        .default_width(MODAL_WIDTH)
         .show(ctx, |ui| {
             ui.set_width(MODAL_WIDTH);
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
 
             let active_range = app.project.resolved_export_range();
             if matches!(app.export_modal.scope, ExportScope::InOutRange) && active_range.is_none() {
@@ -164,7 +179,10 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
             };
 
             let is_audio_only = app.export_modal.format.is_audio_only();
-            let done_form_snapshot = if matches!(app.export_modal.state, ExportState::Done { .. }) {
+            let reset_on_edit_snapshot = if matches!(
+                app.export_modal.state,
+                ExportState::Done { .. } | ExportState::GpuUnavailableAskCpu { .. }
+            ) {
                 Some((
                     app.export_modal.video_title.clone(),
                     app.export_modal.output_dir.clone(),
@@ -184,7 +202,13 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                 .export_modal
                 .resolved_output_path()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| t.export_untitled_file.to_string());
+                .unwrap_or_else(|| match app.export_modal.format {
+                    ExportFormat::AudioMp3 => t.export_untitled_file_mp3.to_string(),
+                    ExportFormat::AudioWav => t.export_untitled_file_wav.to_string(),
+                    ExportFormat::Mp4H264 | ExportFormat::Mp4Hevc => {
+                        t.export_untitled_file.to_string()
+                    }
+                });
 
             // Top summary strip
             Frame::NONE
@@ -243,7 +267,14 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                     });
                 });
 
-            ui.add_enabled_ui(!is_running, |ui| {
+            let max_body_h = (ctx.screen_rect().height() - 190.0).max(220.0);
+            egui::ScrollArea::vertical()
+                .id_salt("export_modal_body_scroll")
+                .auto_shrink([false, true])
+                .max_height(max_body_h)
+                .show(ui, |ui| {
+                    ui.set_width(MODAL_WIDTH);
+                    ui.add_enabled_ui(!is_running, |ui| {
                 // Card 1: Output file
                 export_card(ui, |ui| {
                     ui.label(
@@ -463,14 +494,21 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                                 ui.label(RichText::new(t.export_encoder).size(12.0).color(TEXT_MUTED));
                                 egui::ComboBox::from_id_salt("export_codec")
                                     .width(348.0)
-                                    .selected_text(app.codec_display_label(app.export_modal.codec))
+                                    .selected_text(format_codec_label_for_format(
+                                        &app.codec_display_label(app.export_modal.codec),
+                                        app.export_modal.format,
+                                    ))
                                     .show_ui(ui, |ui| {
                                         for (idx, gpu) in app.available_gpu_codecs.iter().enumerate() {
+                                            let base_label = format_codec_label_for_format(
+                                                &gpu.display_label,
+                                                app.export_modal.format,
+                                            );
                                             let label = if idx == 0 && app.available_gpu_codecs.len() > 1
                                             {
-                                                format!("{} {}", gpu.display_label, t.export_recommended_suffix)
+                                                format!("{} {}", base_label, t.export_recommended_suffix)
                                             } else {
-                                                gpu.display_label.clone()
+                                                base_label
                                             };
                                             if ui
                                                 .selectable_label(
@@ -486,7 +524,10 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                                         if ui
                                             .selectable_label(
                                                 app.export_modal.codec == ExportCodec::H264Cpu,
-                                                ExportCodec::H264Cpu.display_name(),
+                                                format_codec_label_for_format(
+                                                    ExportCodec::H264Cpu.display_name(),
+                                                    app.export_modal.format,
+                                                ),
                                             )
                                             .clicked()
                                         {
@@ -726,9 +767,10 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                         }
                     }
                 });
-            });
+                    });
+                });
 
-            if let Some(prev) = done_form_snapshot {
+            if let Some(prev) = reset_on_edit_snapshot {
                 let current = (
                     app.export_modal.video_title.clone(),
                     app.export_modal.output_dir.clone(),
@@ -743,6 +785,7 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                 );
                 if current != prev {
                     app.export_modal.state = ExportState::Idle;
+                    is_asking_cpu = false;
                 }
             }
 
@@ -862,7 +905,12 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(t.export_gpu_ask_cpu).color(TEXT_PRIMARY),
+                                RichText::new(if app.export_modal.format == ExportFormat::Mp4Hevc {
+                                    t.export_gpu_ask_cpu_hevc
+                                } else {
+                                    t.export_gpu_ask_cpu
+                                })
+                                .color(TEXT_PRIMARY),
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -916,44 +964,55 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
             }
 
             ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if is_running {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(t.cancel)
-                                    .strong()
-                                    .color(Color32::WHITE),
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 28.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if is_running {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(t.cancel)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(185, 58, 58))
+                                .corner_radius(CornerRadius::same(6)),
                             )
-                            .fill(Color32::from_rgb(185, 58, 58))
-                            .corner_radius(CornerRadius::same(6)),
+                            .clicked()
+                        {
+                            app.cancel_export();
+                        }
+                    } else if let Some(ref path) = done_output_path {
+                        if icon_text_button(
+                            ui,
+                            Icon::Folder,
+                            t.export_open_folder,
+                            true,
+                            false,
+                            true,
                         )
                         .clicked()
+                        {
+                            open_export_folder(path);
+                        }
+                    } else if icon_text_button(
+                        ui,
+                        Icon::Export,
+                        t.export_start_btn,
+                        !is_asking_cpu,
+                        false,
+                        true,
+                    )
+                    .clicked()
                     {
-                        app.cancel_export();
+                        app.start_export();
                     }
-                } else if let Some(ref path) = done_output_path {
-                    if icon_text_button(ui, Icon::Folder, t.export_open_folder, true, false, true)
-                        .clicked()
-                    {
-                        open_export_folder(path);
+                    if ui.add_enabled(!is_running, Button::new(t.close)).clicked() {
+                        app.export_modal.open = false;
                     }
-                } else if icon_text_button(
-                    ui,
-                    Icon::Export,
-                    t.export_start_btn,
-                    !is_asking_cpu,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    app.start_export();
-                }
-                if ui.add_enabled(!is_running, Button::new(t.close)).clicked() {
-                    app.export_modal.open = false;
-                }
-            });
+                },
+            );
         });
 
     if confirm_cpu {

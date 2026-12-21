@@ -45,6 +45,11 @@ pub(super) fn handle_interactions_and_overlays(
     x_to_time: &dyn Fn(f32) -> TimeUs,
 ) {
     let t = app.t();
+    let modal_open = app.export_modal.open
+        || app.preferences_modal_open
+        || app.help_modal_open
+        || app.pending_confirm.is_some()
+        || app.pending_autosave_recovery;
     let body_clip_rect = Rect::from_min_max(
         Pos2::new(full_rect.left(), tracks_rect.top()),
         full_rect.max,
@@ -154,14 +159,14 @@ pub(super) fn handle_interactions_and_overlays(
             let playhead_px = time_to_x(app.playhead_us);
             let playhead_visible =
                 playhead_px >= tracks_rect.left() && playhead_px <= tracks_rect.right();
-            let min_pill_cy = tracks_rect.top() + 16.0;
-            let max_pill_cy = (tracks_rect.bottom() - 16.0).max(min_pill_cy);
+            let min_pill_cy = tracks_rect.top() + 20.0;
+            let max_pill_cy = (tracks_rect.bottom() - 20.0).max(min_pill_cy);
             let split_pill_cy =
                 (tracks_rect.top() + app.split_pill_y_offset).clamp(min_pill_cy, max_pill_cy);
-            let split_pill_rect = if playhead_visible && tracks_rect.height() >= 34.0 {
+            let split_pill_rect = if playhead_visible && tracks_rect.height() >= 40.0 {
                 Some(Rect::from_center_size(
                     Pos2::new(playhead_px, split_pill_cy),
-                    Vec2::new(22.0, 28.0),
+                    Vec2::new(26.0, 36.0),
                 ))
             } else {
                 None
@@ -177,9 +182,10 @@ pub(super) fn handle_interactions_and_overlays(
                             Sense::click_and_drag(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Clic: cortar en el cabezal (S) · Arrastrar: mover cabezal y botón");
+                        .on_hover_text(t.tl_split_pill_tip);
                     hovering_split_pill = pill_resp.hovered();
                     if primary_pressed
+                        && !modal_open
                         && !ctx.memory(|m| m.any_popup_open())
                         && latest_pos.is_some_and(|pos| pill_r.contains(pos))
                     {
@@ -299,7 +305,11 @@ pub(super) fn handle_interactions_and_overlays(
                 }
             }
 
-            if primary_double_clicked && !any_header_btn_hovered && !hovering_split_pill {
+            if primary_double_clicked
+                && !modal_open
+                && !any_header_btn_hovered
+                && !hovering_split_pill
+            {
                 if let Some(pos) = latest_pos {
                     if let Some(ti) = hit_track_resize_border(
                         &app.project.tracks,
@@ -314,7 +324,7 @@ pub(super) fn handle_interactions_and_overlays(
                 }
             }
 
-            if response.double_clicked() && !hovering_split_pill {
+            if response.double_clicked() && !modal_open && !hovering_split_pill {
                 if let Some(pos) = response.interact_pointer_pos().or(latest_pos) {
                     if let Some((clip_id, _)) =
                         hit_test_clip(app, pos, tracks_rect, base_y, time_to_x, px_per_us)
@@ -326,7 +336,8 @@ pub(super) fn handle_interactions_and_overlays(
             }
 
             let mut started_track_resize = false;
-            if !any_header_btn_hovered
+            if !modal_open
+                && !any_header_btn_hovered
                 && !hovering_split_pill
                 && !started_split_pill_drag
                 && app.dragging_asset_id.is_none()
@@ -353,7 +364,8 @@ pub(super) fn handle_interactions_and_overlays(
             }
 
             let mut started_track_reorder = false;
-            if !started_track_resize
+            if !modal_open
+                && !started_track_resize
                 && !any_header_btn_hovered
                 && !hovering_split_pill
                 && !started_split_pill_drag
@@ -465,22 +477,28 @@ pub(super) fn handle_interactions_and_overlays(
                                         }
                                     }
                                     HitKind::LeftEdge => {
-                                        app.drag = TimelineDrag::TrimLeft {
-                                            clip_id,
-                                            snapshot_pushed: false,
-                                        };
+                                        if !track_locked {
+                                            app.drag = TimelineDrag::TrimLeft {
+                                                clip_id,
+                                                snapshot_pushed: false,
+                                            };
+                                        }
                                     }
                                     HitKind::RightEdge => {
-                                        app.drag = TimelineDrag::TrimRight {
-                                            clip_id,
-                                            snapshot_pushed: false,
-                                        };
+                                        if !track_locked {
+                                            app.drag = TimelineDrag::TrimRight {
+                                                clip_id,
+                                                snapshot_pushed: false,
+                                            };
+                                        }
                                     }
                                     HitKind::VolumeLine => {
-                                        app.drag = TimelineDrag::AdjustVolume {
-                                            clip_id,
-                                            snapshot_pushed: false,
-                                        };
+                                        if !track_locked {
+                                            app.drag = TimelineDrag::AdjustVolume {
+                                                clip_id,
+                                                snapshot_pushed: false,
+                                            };
+                                        }
                                     }
                                     HitKind::Body => {
                                         let clip_start = app
@@ -505,15 +523,17 @@ pub(super) fn handle_interactions_and_overlays(
                                         } else {
                                             Vec::new()
                                         };
-                                        let offset_us = x_to_time(pos.x) - clip_start;
-                                        app.drag = TimelineDrag::MoveClip {
-                                            clip_id,
-                                            offset_us,
-                                            press_x: pos.x,
-                                            started: false,
-                                            snapshot_pushed: false,
-                                            group_origins,
-                                        };
+                                        if !group_origins.is_empty() {
+                                            let offset_us = x_to_time(pos.x) - clip_start;
+                                            app.drag = TimelineDrag::MoveClip {
+                                                clip_id,
+                                                offset_us,
+                                                press_x: pos.x,
+                                                started: false,
+                                                snapshot_pushed: false,
+                                                group_origins,
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -580,9 +600,9 @@ pub(super) fn handle_interactions_and_overlays(
                                 };
                             }
                             if dragged {
-                                let max_off = (tracks_rect.height() - 16.0).max(16.0);
+                                let max_off = (tracks_rect.height() - 20.0).max(20.0);
                                 app.split_pill_y_offset =
-                                    (pos.y - grab_offset_y - tracks_rect.top()).clamp(16.0, max_off);
+                                    (pos.y - grab_offset_y - tracks_rect.top()).clamp(20.0, max_off);
                                 if scrubbed_x {
                                     let raw = x_to_time(pos.x);
                                     let (snapped, guide) = if app.snap_enabled {
@@ -606,17 +626,22 @@ pub(super) fn handle_interactions_and_overlays(
                             if !started && (pos.x - press_x).abs() > 3.0 {
                                 started = true;
                             }
-                            if started {
+                            if started && !group_origins.is_empty() {
                                 if !snapshot_pushed {
                                     app.push_undo_snapshot();
                                     snapshot_pushed = true;
                                 }
                                 let raw_start = (x_to_time(pos.x) - offset_us).max(0);
                                 let (new_start, guide) = if app.snap_enabled {
-                                    snap_time(
+                                    let exclude_ids: Vec<uuid::Uuid> = if group_origins.len() > 1 {
+                                        group_origins.iter().map(|(cid, _)| *cid).collect()
+                                    } else {
+                                        vec![clip_id]
+                                    };
+                                    snap_time_excluding(
                                         &app.project,
                                         raw_start,
-                                        Some(clip_id),
+                                        &exclude_ids,
                                         app.playhead_us,
                                         snap_threshold_us,
                                     )
@@ -671,33 +696,39 @@ pub(super) fn handle_interactions_and_overlays(
                             clip_id,
                             snapshot_pushed,
                         } => {
-                            if !snapshot_pushed {
-                                app.push_undo_snapshot();
-                                app.drag = TimelineDrag::TrimLeft {
-                                    clip_id,
-                                    snapshot_pushed: true,
+                            let is_unlocked = app
+                                .project
+                                .find_clip(clip_id)
+                                .is_some_and(|(ti, _)| !app.project.tracks[ti].locked);
+                            if is_unlocked {
+                                if !snapshot_pushed {
+                                    app.push_undo_snapshot();
+                                    app.drag = TimelineDrag::TrimLeft {
+                                        clip_id,
+                                        snapshot_pushed: true,
+                                    };
+                                }
+                                let raw = x_to_time(pos.x);
+                                let (snapped, guide) = if app.snap_enabled {
+                                    snap_time(
+                                        &app.project,
+                                        raw,
+                                        Some(clip_id),
+                                        app.playhead_us,
+                                        snap_threshold_us,
+                                    )
+                                } else {
+                                    (raw, None)
                                 };
-                            }
-                            let raw = x_to_time(pos.x);
-                            let (snapped, guide) = if app.snap_enabled {
-                                snap_time(
-                                    &app.project,
-                                    raw,
-                                    Some(clip_id),
-                                    app.playhead_us,
-                                    snap_threshold_us,
-                                )
-                            } else {
-                                (raw, None)
-                            };
-                            app.snap_guide_us = guide;
-                            if trim_clip_left(&mut app.project, clip_id, snapped).is_ok() {
-                                if let Some((ti, _)) = app.project.find_clip(clip_id) {
-                                    yuicut_core::sync_transitions_on_track(
-                                        &mut app.project,
-                                        ti,
-                                        app.auto_crossfade,
-                                    );
+                                app.snap_guide_us = guide;
+                                if trim_clip_left(&mut app.project, clip_id, snapped).is_ok() {
+                                    if let Some((ti, _)) = app.project.find_clip(clip_id) {
+                                        yuicut_core::sync_transitions_on_track(
+                                            &mut app.project,
+                                            ti,
+                                            app.auto_crossfade,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -705,33 +736,39 @@ pub(super) fn handle_interactions_and_overlays(
                             clip_id,
                             snapshot_pushed,
                         } => {
-                            if !snapshot_pushed {
-                                app.push_undo_snapshot();
-                                app.drag = TimelineDrag::TrimRight {
-                                    clip_id,
-                                    snapshot_pushed: true,
+                            let is_unlocked = app
+                                .project
+                                .find_clip(clip_id)
+                                .is_some_and(|(ti, _)| !app.project.tracks[ti].locked);
+                            if is_unlocked {
+                                if !snapshot_pushed {
+                                    app.push_undo_snapshot();
+                                    app.drag = TimelineDrag::TrimRight {
+                                        clip_id,
+                                        snapshot_pushed: true,
+                                    };
+                                }
+                                let raw = x_to_time(pos.x);
+                                let (snapped, guide) = if app.snap_enabled {
+                                    snap_time(
+                                        &app.project,
+                                        raw,
+                                        Some(clip_id),
+                                        app.playhead_us,
+                                        snap_threshold_us,
+                                    )
+                                } else {
+                                    (raw, None)
                                 };
-                            }
-                            let raw = x_to_time(pos.x);
-                            let (snapped, guide) = if app.snap_enabled {
-                                snap_time(
-                                    &app.project,
-                                    raw,
-                                    Some(clip_id),
-                                    app.playhead_us,
-                                    snap_threshold_us,
-                                )
-                            } else {
-                                (raw, None)
-                            };
-                            app.snap_guide_us = guide;
-                            if trim_clip_right(&mut app.project, clip_id, snapped).is_ok() {
-                                if let Some((ti, _)) = app.project.find_clip(clip_id) {
-                                    yuicut_core::sync_transitions_on_track(
-                                        &mut app.project,
-                                        ti,
-                                        app.auto_crossfade,
-                                    );
+                                app.snap_guide_us = guide;
+                                if trim_clip_right(&mut app.project, clip_id, snapped).is_ok() {
+                                    if let Some((ti, _)) = app.project.find_clip(clip_id) {
+                                        yuicut_core::sync_transitions_on_track(
+                                            &mut app.project,
+                                            ti,
+                                            app.auto_crossfade,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -739,64 +776,70 @@ pub(super) fn handle_interactions_and_overlays(
                             clip_id,
                             mut snapshot_pushed,
                         } => {
-                            if !snapshot_pushed {
-                                app.push_undo_snapshot();
-                                snapshot_pushed = true;
-                                app.drag = TimelineDrag::AdjustVolume {
-                                    clip_id,
-                                    snapshot_pushed,
-                                };
-                            }
-                            let wave_info = app.project.find_clip(clip_id).and_then(|(ti, c)| {
-                                let (y0, y1) = track_y_range(&app.project.tracks, ti, base_y);
-                                let cx0 = time_to_x(c.timeline_start_us);
-                                let cx1 = time_to_x(c.timeline_end_us()).max(cx0 + 6.0);
-                                let crect =
-                                    Rect::from_min_max(Pos2::new(cx0, y0 + 3.0), Pos2::new(cx1, y1 - 3.0));
-                                let has_aud = clip_has_audio(&app.project, c, app.project.tracks[ti].kind);
-                                clip_audio_wave_rect(
-                                    crect,
-                                    app.project.tracks[ti].kind,
-                                    has_aud,
-                                    app.project.tracks[ti].collapsed,
-                                )
-                            });
-                            if let Some(wave_rect) = wave_info {
-                                let new_vol = y_to_volume(pos.y, wave_rect);
-                                if let Some((_, c)) = app.project.find_clip_mut(clip_id) {
-                                    c.volume = new_vol;
+                            let is_unlocked = app
+                                .project
+                                .find_clip(clip_id)
+                                .is_some_and(|(ti, _)| !app.project.tracks[ti].locked);
+                            if is_unlocked {
+                                if !snapshot_pushed {
+                                    app.push_undo_snapshot();
+                                    snapshot_pushed = true;
+                                    app.drag = TimelineDrag::AdjustVolume {
+                                        clip_id,
+                                        snapshot_pushed,
+                                    };
                                 }
-                                // Floating volume percentage pill
-                                let tip_painter = ctx.layer_painter(egui::LayerId::new(
-                                    egui::Order::Tooltip,
-                                    egui::Id::new("volume_drag_tooltip"),
-                                ));
-                                let label = t.fmt_volume_drag(new_vol * 100.0);
-                                let galley = tip_painter.layout_no_wrap(
-                                    label,
-                                    FontId::proportional(11.5),
-                                    TEXT_PRIMARY,
-                                );
-                                let tip_rect = Rect::from_min_size(
-                                    pos + Vec2::new(12.0, -24.0),
-                                    galley.size() + Vec2::new(14.0, 8.0),
-                                );
-                                tip_painter.rect_filled(
-                                    tip_rect,
-                                    CornerRadius::same(4),
-                                    BG_DARKEST,
-                                );
-                                tip_painter.rect_stroke(
-                                    tip_rect,
-                                    CornerRadius::same(4),
-                                    Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
-                                    egui::StrokeKind::Inside,
-                                );
-                                tip_painter.galley(
-                                    tip_rect.min + Vec2::new(7.0, 4.0),
-                                    galley,
-                                    TEXT_PRIMARY,
-                                );
+                                let wave_info = app.project.find_clip(clip_id).and_then(|(ti, c)| {
+                                    let (y0, y1) = track_y_range(&app.project.tracks, ti, base_y);
+                                    let cx0 = time_to_x(c.timeline_start_us);
+                                    let cx1 = time_to_x(c.timeline_end_us()).max(cx0 + 6.0);
+                                    let crect =
+                                        Rect::from_min_max(Pos2::new(cx0, y0 + 3.0), Pos2::new(cx1, y1 - 3.0));
+                                    let has_aud = clip_has_audio(&app.project, c, app.project.tracks[ti].kind);
+                                    clip_audio_wave_rect(
+                                        crect,
+                                        app.project.tracks[ti].kind,
+                                        has_aud,
+                                        app.project.tracks[ti].collapsed,
+                                    )
+                                });
+                                if let Some(wave_rect) = wave_info {
+                                    let new_vol = y_to_volume(pos.y, wave_rect);
+                                    if let Some((_, c)) = app.project.find_clip_mut(clip_id) {
+                                        c.volume = new_vol;
+                                    }
+                                    // Floating volume percentage pill
+                                    let tip_painter = ctx.layer_painter(egui::LayerId::new(
+                                        egui::Order::Tooltip,
+                                        egui::Id::new("volume_drag_tooltip"),
+                                    ));
+                                    let label = t.fmt_volume_drag(new_vol * 100.0);
+                                    let galley = tip_painter.layout_no_wrap(
+                                        label,
+                                        FontId::proportional(11.5),
+                                        TEXT_PRIMARY,
+                                    );
+                                    let tip_rect = Rect::from_min_size(
+                                        pos + Vec2::new(12.0, -24.0),
+                                        galley.size() + Vec2::new(14.0, 8.0),
+                                    );
+                                    tip_painter.rect_filled(
+                                        tip_rect,
+                                        CornerRadius::same(4),
+                                        BG_DARKEST,
+                                    );
+                                    tip_painter.rect_stroke(
+                                        tip_rect,
+                                        CornerRadius::same(4),
+                                        Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    tip_painter.galley(
+                                        tip_rect.min + Vec2::new(7.0, 4.0),
+                                        galley,
+                                        TEXT_PRIMARY,
+                                    );
+                                }
                             }
                         }
                         TimelineDrag::AdjustFadeIn {
@@ -805,54 +848,60 @@ pub(super) fn handle_interactions_and_overlays(
                             start_fade_us,
                             mut snapshot_pushed,
                         } => {
-                            if !snapshot_pushed {
-                                app.push_undo_snapshot();
-                                snapshot_pushed = true;
-                                app.drag = TimelineDrag::AdjustFadeIn {
-                                    clip_id,
-                                    start_x,
-                                    start_fade_us,
-                                    snapshot_pushed,
-                                };
-                            }
-                            if let Some((_, clip)) = app.project.find_clip_mut(clip_id) {
-                                let delta_us = ((pos.x - start_x) / px_per_us).round() as TimeUs;
-                                let raw_us = (start_fade_us + delta_us).max(0);
-                                let snapped_us = if (raw_us as f32 * px_per_us) < 4.0 {
-                                    0
-                                } else {
-                                    raw_us
-                                };
-                                let max_fi = clip.duration_us.saturating_sub(clip.fade_out_us);
-                                let new_fi = snapped_us.min(max_fi);
-                                clip.fade_in_us = new_fi;
+                            let is_unlocked = app
+                                .project
+                                .find_clip(clip_id)
+                                .is_some_and(|(ti, _)| !app.project.tracks[ti].locked);
+                            if is_unlocked {
+                                if !snapshot_pushed {
+                                    app.push_undo_snapshot();
+                                    snapshot_pushed = true;
+                                    app.drag = TimelineDrag::AdjustFadeIn {
+                                        clip_id,
+                                        start_x,
+                                        start_fade_us,
+                                        snapshot_pushed,
+                                    };
+                                }
+                                if let Some((_, clip)) = app.project.find_clip_mut(clip_id) {
+                                    let delta_us = ((pos.x - start_x) / px_per_us).round() as TimeUs;
+                                    let raw_us = (start_fade_us + delta_us).max(0);
+                                    let snapped_us = if (raw_us as f32 * px_per_us) < 4.0 {
+                                        0
+                                    } else {
+                                        raw_us
+                                    };
+                                    let max_fi = clip.duration_us.saturating_sub(clip.fade_out_us);
+                                    let new_fi = snapped_us.min(max_fi);
+                                    clip.fade_in_us = new_fi;
 
-                                let tip_painter = ctx.layer_painter(egui::LayerId::new(
-                                    egui::Order::Tooltip,
-                                    egui::Id::new("fade_drag_tooltip"),
-                                ));
-                                let label = format!("Fade-in: +{}", format_fade_duration(new_fi));
-                                let galley = tip_painter.layout_no_wrap(
-                                    label,
-                                    FontId::proportional(11.5),
-                                    TEXT_PRIMARY,
-                                );
-                                let tip_rect = Rect::from_min_size(
-                                    pos + Vec2::new(12.0, -24.0),
-                                    galley.size() + Vec2::new(14.0, 8.0),
-                                );
-                                tip_painter.rect_filled(tip_rect, CornerRadius::same(4), BG_DARKEST);
-                                tip_painter.rect_stroke(
-                                    tip_rect,
-                                    CornerRadius::same(4),
-                                    Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
-                                    egui::StrokeKind::Inside,
-                                );
-                                tip_painter.galley(
-                                    tip_rect.min + Vec2::new(7.0, 4.0),
-                                    galley,
-                                    TEXT_PRIMARY,
-                                );
+                                    let tip_painter = ctx.layer_painter(egui::LayerId::new(
+                                        egui::Order::Tooltip,
+                                        egui::Id::new("fade_drag_tooltip"),
+                                    ));
+                                    let label = format!("Fade-in: +{}", format_fade_duration(new_fi));
+                                    let galley = tip_painter.layout_no_wrap(
+                                        label,
+                                        FontId::proportional(11.5),
+                                        TEXT_PRIMARY,
+                                    );
+                                    let tip_rect = Rect::from_min_size(
+                                        pos + Vec2::new(12.0, -24.0),
+                                        galley.size() + Vec2::new(14.0, 8.0),
+                                    );
+                                    tip_painter.rect_filled(tip_rect, CornerRadius::same(4), BG_DARKEST);
+                                    tip_painter.rect_stroke(
+                                        tip_rect,
+                                        CornerRadius::same(4),
+                                        Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    tip_painter.galley(
+                                        tip_rect.min + Vec2::new(7.0, 4.0),
+                                        galley,
+                                        TEXT_PRIMARY,
+                                    );
+                                }
                             }
                         }
                         TimelineDrag::AdjustFadeOut {
@@ -861,54 +910,60 @@ pub(super) fn handle_interactions_and_overlays(
                             start_fade_us,
                             mut snapshot_pushed,
                         } => {
-                            if !snapshot_pushed {
-                                app.push_undo_snapshot();
-                                snapshot_pushed = true;
-                                app.drag = TimelineDrag::AdjustFadeOut {
-                                    clip_id,
-                                    start_x,
-                                    start_fade_us,
-                                    snapshot_pushed,
-                                };
-                            }
-                            if let Some((_, clip)) = app.project.find_clip_mut(clip_id) {
-                                let delta_us = ((start_x - pos.x) / px_per_us).round() as TimeUs;
-                                let raw_us = (start_fade_us + delta_us).max(0);
-                                let snapped_us = if (raw_us as f32 * px_per_us) < 4.0 {
-                                    0
-                                } else {
-                                    raw_us
-                                };
-                                let max_fo = clip.duration_us.saturating_sub(clip.fade_in_us);
-                                let new_fo = snapped_us.min(max_fo);
-                                clip.fade_out_us = new_fo;
+                            let is_unlocked = app
+                                .project
+                                .find_clip(clip_id)
+                                .is_some_and(|(ti, _)| !app.project.tracks[ti].locked);
+                            if is_unlocked {
+                                if !snapshot_pushed {
+                                    app.push_undo_snapshot();
+                                    snapshot_pushed = true;
+                                    app.drag = TimelineDrag::AdjustFadeOut {
+                                        clip_id,
+                                        start_x,
+                                        start_fade_us,
+                                        snapshot_pushed,
+                                    };
+                                }
+                                if let Some((_, clip)) = app.project.find_clip_mut(clip_id) {
+                                    let delta_us = ((start_x - pos.x) / px_per_us).round() as TimeUs;
+                                    let raw_us = (start_fade_us + delta_us).max(0);
+                                    let snapped_us = if (raw_us as f32 * px_per_us) < 4.0 {
+                                        0
+                                    } else {
+                                        raw_us
+                                    };
+                                    let max_fo = clip.duration_us.saturating_sub(clip.fade_in_us);
+                                    let new_fo = snapped_us.min(max_fo);
+                                    clip.fade_out_us = new_fo;
 
-                                let tip_painter = ctx.layer_painter(egui::LayerId::new(
-                                    egui::Order::Tooltip,
-                                    egui::Id::new("fade_drag_tooltip"),
-                                ));
-                                let label = format!("Fade-out: -{}", format_fade_duration(new_fo));
-                                let galley = tip_painter.layout_no_wrap(
-                                    label,
-                                    FontId::proportional(11.5),
-                                    TEXT_PRIMARY,
-                                );
-                                let tip_rect = Rect::from_min_size(
-                                    pos + Vec2::new(12.0, -24.0),
-                                    galley.size() + Vec2::new(14.0, 8.0),
-                                );
-                                tip_painter.rect_filled(tip_rect, CornerRadius::same(4), BG_DARKEST);
-                                tip_painter.rect_stroke(
-                                    tip_rect,
-                                    CornerRadius::same(4),
-                                    Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
-                                    egui::StrokeKind::Inside,
-                                );
-                                tip_painter.galley(
-                                    tip_rect.min + Vec2::new(7.0, 4.0),
-                                    galley,
-                                    TEXT_PRIMARY,
-                                );
+                                    let tip_painter = ctx.layer_painter(egui::LayerId::new(
+                                        egui::Order::Tooltip,
+                                        egui::Id::new("fade_drag_tooltip"),
+                                    ));
+                                    let label = format!("Fade-out: -{}", format_fade_duration(new_fo));
+                                    let galley = tip_painter.layout_no_wrap(
+                                        label,
+                                        FontId::proportional(11.5),
+                                        TEXT_PRIMARY,
+                                    );
+                                    let tip_rect = Rect::from_min_size(
+                                        pos + Vec2::new(12.0, -24.0),
+                                        galley.size() + Vec2::new(14.0, 8.0),
+                                    );
+                                    tip_painter.rect_filled(tip_rect, CornerRadius::same(4), BG_DARKEST);
+                                    tip_painter.rect_stroke(
+                                        tip_rect,
+                                        CornerRadius::same(4),
+                                        Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    tip_painter.galley(
+                                        tip_rect.min + Vec2::new(7.0, 4.0),
+                                        galley,
+                                        TEXT_PRIMARY,
+                                    );
+                                }
                             }
                         }
                         TimelineDrag::ResizeTrack {
@@ -1070,13 +1125,12 @@ pub(super) fn handle_interactions_and_overlays(
                     app.stop_playback();
                     let raw = x_to_time(anchor.x);
                     let playhead_snap_threshold_us = (10.0 / px_per_us).round() as TimeUs;
-                    let (snapped, guide) = if app.snap_enabled {
+                    let (snapped, _guide) = if app.snap_enabled {
                         snap_playhead_time(&app.project, raw, playhead_snap_threshold_us)
                     } else {
                         (raw, None)
                     };
                     app.playhead_us = snapped;
-                    app.snap_guide_us = guide;
                 } else if split_on_release {
                     app.split_at_playhead();
                 } else if resume_playback {
@@ -1266,17 +1320,15 @@ pub(super) fn handle_interactions_and_overlays(
                             && !ctx_track_locked
                             && !ctx_asset_missing
                             && is_video_asset
-                        {
-                            if ui
+                            && ui
                                 .add_enabled(
                                     ctx_clip.contains_time(app.playhead_us),
                                     Button::new(t.tl_ctx_freeze_frame),
                                 )
                                 .clicked()
-                            {
-                                pending_freeze_clip = Some(ctx_clip_id);
-                                ui.close_menu();
-                            }
+                        {
+                            pending_freeze_clip = Some(ctx_clip_id);
+                            ui.close_menu();
                         }
                         if (has_predecessor || has_transition) && !ctx_track_locked {
                             if has_transition {
@@ -1284,17 +1336,17 @@ pub(super) fn handle_interactions_and_overlays(
                                     pending_transition = Some((ctx_clip_id, None));
                                     ui.close_menu();
                                 }
-                            } else if has_predecessor {
-                                if ui.button(t.tl_ctx_add_crossfade).clicked() {
-                                    pending_transition = Some((
-                                        ctx_clip_id,
-                                        Some(yuicut_core::ClipTransition {
-                                            kind: yuicut_core::TransitionKind::Crossfade,
-                                            duration_us: yuicut_core::DEFAULT_TRANSITION_DURATION_US,
-                                        }),
-                                    ));
-                                    ui.close_menu();
-                                }
+                            } else if has_predecessor
+                                && ui.button(t.tl_ctx_add_crossfade).clicked()
+                            {
+                                pending_transition = Some((
+                                    ctx_clip_id,
+                                    Some(yuicut_core::ClipTransition {
+                                        kind: yuicut_core::TransitionKind::Crossfade,
+                                        duration_us: yuicut_core::DEFAULT_TRANSITION_DURATION_US,
+                                    }),
+                                ));
+                                ui.close_menu();
                             }
                         }
                         if ui
@@ -1582,10 +1634,10 @@ pub(super) fn handle_interactions_and_overlays(
                     Stroke::new(1.8_f32, PLAYHEAD_RED),
                 );
 
-                if tracks_rect.height() >= 34.0 {
+                if tracks_rect.height() >= 40.0 {
                     let cy = (tracks_rect.top() + app.split_pill_y_offset)
                         .clamp(min_pill_cy, max_pill_cy);
-                    let pill = Rect::from_center_size(Pos2::new(px, cy), Vec2::new(22.0, 28.0));
+                    let pill = Rect::from_center_size(Pos2::new(px, cy), Vec2::new(26.0, 36.0));
                     let pill_active = hovering_split_pill
                         || matches!(app.drag, TimelineDrag::ScrubbingFromSplitPill { .. });
                     let pill_fill = if pill_active {
@@ -1593,16 +1645,16 @@ pub(super) fn handle_interactions_and_overlays(
                     } else {
                         PLAYHEAD_RED
                     };
-                    painter.rect_filled(pill, CornerRadius::same(11), pill_fill);
+                    painter.rect_filled(pill, CornerRadius::same(13), pill_fill);
                     if pill_active {
                         painter.rect_stroke(
                             pill,
-                            CornerRadius::same(11),
+                            CornerRadius::same(13),
                             Stroke::new(1.2_f32, Color32::WHITE),
                             egui::StrokeKind::Inside,
                         );
                     }
-                    let icon_rect = Rect::from_center_size(pill.center(), Vec2::splat(14.5));
+                    let icon_rect = Rect::from_center_size(pill.center(), Vec2::splat(17.0));
                     paint_icon(painter, icon_rect, Icon::ScissorsVertical, Color32::WHITE);
                 }
             }

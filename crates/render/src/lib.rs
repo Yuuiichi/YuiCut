@@ -50,10 +50,12 @@ impl FrameCache {
     pub fn get(&mut self, key: &FrameKey) -> Option<Arc<ColorImage>> {
         if let Some(img) = self.entries.get(key) {
             let cloned = Arc::clone(img);
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
+            if self.order.back() != Some(key) {
+                if let Some(pos) = self.order.iter().position(|k| k == key) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(*key);
             }
-            self.order.push_back(*key);
             return Some(cloned);
         }
         None
@@ -97,6 +99,12 @@ impl FrameCache {
         });
         self.order.retain(|k| k.asset_id != asset_id);
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.current_bytes = 0;
+    }
 }
 
 /// Manages a reusable GPU texture handle for a preview viewport layer.
@@ -125,6 +133,13 @@ impl PreviewTexture {
         self.update_with_color(ctx, key, (0, 1000, 1000), image);
     }
 
+    pub fn is_up_to_date(&self, key: FrameKey, color_key: (i16, i16, i16)) -> bool {
+        self.last_key == Some(key)
+            && self.last_color == color_key
+            && self.handle.is_some()
+            && self.has_frame
+    }
+
     pub fn update_with_color(
         &mut self,
         ctx: &Context,
@@ -132,11 +147,7 @@ impl PreviewTexture {
         color_key: (i16, i16, i16),
         image: Arc<ColorImage>,
     ) {
-        if self.last_key == Some(key)
-            && self.last_color == color_key
-            && self.handle.is_some()
-            && self.has_frame
-        {
+        if self.is_up_to_date(key, color_key) {
             return;
         }
         match &mut self.handle {
@@ -223,5 +234,31 @@ mod tests {
         assert_eq!(cache.current_bytes, per_img_bytes);
         assert!(cache.get(&FrameKey::from_time_us(a1, 0, 0)).is_none());
         assert!(cache.get(&FrameKey::from_time_us(a2, 0, 0)).is_some());
+    }
+
+    #[test]
+    fn test_frame_cache_clear() {
+        let mut cache = FrameCache::new(16);
+        let a1 = Uuid::new_v4();
+        let a2 = Uuid::new_v4();
+        let k1 = FrameKey::from_time_us(a1, 0, 0);
+        let k2 = FrameKey::from_time_us(a2, 50_000, 0);
+
+        let img1 = Arc::new(ColorImage::new([10, 10], egui::Color32::RED));
+        let img2 = Arc::new(ColorImage::new([10, 10], egui::Color32::BLUE));
+        cache.insert(k1, img1);
+        cache.insert(k2, img2);
+
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(cache.current_bytes, 10 * 10 * 4 * 2);
+
+        cache.clear();
+
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_none());
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.order.len(), 0);
+        assert_eq!(cache.current_bytes, 0);
     }
 }

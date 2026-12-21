@@ -338,8 +338,37 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             poly(&[(7.5, 9.0), (12.0, 4.5), (16.5, 9.0)], false);
         }
         Icon::Plus => {
-            line(12.0, 5.0, 12.0, 19.0);
-            line(5.0, 12.0, 19.0, 12.0);
+            let thickness = (size * 0.14).round().clamp(1.0, 3.0);
+            let is_even = (thickness as i32) % 2 == 0;
+            let cx = if is_even {
+                rect.center().x.round()
+            } else {
+                rect.center().x.floor() + 0.5
+            };
+            let cy = if is_even {
+                rect.center().y.round()
+            } else {
+                rect.center().y.floor() + 0.5
+            };
+            let half_t = thickness * 0.5;
+            let arm = ((size * 0.72 - thickness) * 0.5).round().max(2.0);
+            let half_len = arm + half_t;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - half_t, cy - half_len),
+                    Pos2::new(cx + half_t, cy + half_len),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - half_len, cy - half_t),
+                    Pos2::new(cx + half_len, cy + half_t),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
         }
         Icon::Filter => {
             poly(&[(4.0, 5.5), (20.0, 5.5), (14.0, 12.5), (14.0, 18.5), (10.0, 16.5), (10.0, 12.5)], true);

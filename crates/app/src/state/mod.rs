@@ -44,6 +44,7 @@ pub enum MediaTypeFilter {
 #[derive(Debug, Clone)]
 pub struct DecodeRequest {
     pub key: FrameKey,
+    pub clip_id: Uuid,
     pub asset: MediaAsset,
     pub time_us: TimeUs,
     pub max_width: u32,
@@ -52,34 +53,60 @@ pub struct DecodeRequest {
 #[derive(Debug, Clone)]
 pub struct DecodeResult {
     pub key: FrameKey,
-    pub frame: RgbaFrame,
+    pub frame: Option<RgbaFrame>,
 }
 
 #[derive(Debug, Clone)]
 pub enum ImportJob {
-    ProbeAndThumb(PathBuf),
-    ThumbOnly(MediaAsset),
+    ProbeAndThumb {
+        path: PathBuf,
+        project_gen: u64,
+    },
+    ThumbOnly {
+        asset: MediaAsset,
+        project_gen: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum ImportEvent {
-    AssetProbed(MediaAsset),
+    AssetProbed {
+        asset: MediaAsset,
+        project_gen: u64,
+    },
     ThumbnailReady {
         asset_id: Uuid,
         frame: RgbaFrame,
+        project_gen: u64,
     },
-    Failed,
+    Failed {
+        project_gen: u64,
+    },
 }
 
 pub struct ProxyJob {
     pub asset_id: Uuid,
     pub src_path: PathBuf,
     pub dst_path: PathBuf,
+    pub proxy_cache_gen: u64,
+    pub project_gen: u64,
 }
 
 pub enum ProxyEvent {
-    Ready { asset_id: Uuid, proxy_path: PathBuf },
-    Failed { asset_id: Uuid, error: String },
+    Ready {
+        asset_id: Uuid,
+        proxy_path: PathBuf,
+        width: u32,
+        height: u32,
+        proxy_cache_gen: u64,
+        project_gen: u64,
+    },
+    Failed {
+        asset_id: Uuid,
+        error: String,
+        proxy_cache_gen: u64,
+        project_gen: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +426,12 @@ pub fn default_autosave_path() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|dir| dir.join("autosave").join("yuicut_autosave.json")))
 }
 
+struct StartupProbeResult {
+    backend: FfmpegCliBackend,
+    ffmpeg_ready: bool,
+    available_fonts: Option<Vec<SystemFontEntry>>,
+}
+
 pub struct YuiCutApp {
     pub project: Project,
     pub project_path: Option<PathBuf>,
@@ -445,12 +478,15 @@ pub struct YuiCutApp {
     pub preview_clip_drag: Option<PreviewClipDrag>,
     pub editing_preview_text: Option<PreviewTextEdit>,
     pub available_fonts: Vec<SystemFontEntry>,
-    loaded_font_families: HashMap<String, String>,
+    loaded_font_families: HashMap<String, egui::FontFamily>,
     font_defs: egui::FontDefinitions,
 
     // Media backend & async decode
     pub backend: Arc<FfmpegCliBackend>,
+    pub shared_backend: Arc<std::sync::RwLock<Arc<FfmpegCliBackend>>>,
     pub ffmpeg_ready: bool,
+    pub startup_probing: bool,
+    startup_probe_rx: Option<Receiver<StartupProbeResult>>,
     pub available_gpu_codecs: Vec<DetectedGpuCodec>,
     pub cpu_threads: usize,
     decode_tx: Sender<DecodeRequest>,
@@ -463,8 +499,10 @@ pub struct YuiCutApp {
     asset_meta_rx: Receiver<AssetAnalysisEvent>,
     analyzed_asset_ids: HashSet<Uuid>,
     pub proxies_dir: PathBuf,
-    pub proxy_paths: HashMap<Uuid, PathBuf>,
+    pub proxy_paths: HashMap<Uuid, (PathBuf, u32, u32)>,
     pub proxy_generating: HashSet<Uuid>,
+    pub proxy_cache_gen: u64,
+    pub project_gen: u64,
     pub proxy_job_tx: Sender<ProxyJob>,
     pub proxy_res_rx: Receiver<ProxyEvent>,
     pub frame_cache: FrameCache,
@@ -547,39 +585,79 @@ impl YuiCutApp {
         prefs_path: Option<PathBuf>,
         scan_fonts: bool,
     ) -> Self {
-        let backend = Arc::new(FfmpegCliBackend::discover());
-        let ffmpeg_ready = backend.is_available();
-        let available_gpu_codecs = backend.available_gpu_codecs();
+        let backend = Arc::new(FfmpegCliBackend::discover_fast());
+        let shared_backend = Arc::new(std::sync::RwLock::new(Arc::clone(&backend)));
+        let ffmpeg_ready = true;
+        let available_gpu_codecs: Vec<DetectedGpuCodec> = Vec::new();
         let cpu_threads = detected_cpu_threads();
-        let available_fonts = if scan_fonts {
-            scan_system_fonts()
-        } else {
-            Vec::new()
-        };
+        let available_fonts = Vec::new();
+
+        let (startup_tx, startup_rx) = crossbeam_channel::bounded::<StartupProbeResult>(1);
+        {
+            let probe_base = (*backend).clone();
+            let probe_ctx = egui_ctx.clone();
+            let _ = thread::Builder::new()
+                .name("yuicut-startup-probe".into())
+                .spawn(move || {
+                    let avail_base = probe_base.clone();
+                    let gpu_base = probe_base.clone();
+                    let (ffmpeg_ready, probed_backend, available_fonts) = thread::scope(|s| {
+                        let avail_handle = s.spawn(move || avail_base.is_available());
+                        let gpu_handle = s.spawn(move || gpu_base.with_detected_gpu_codecs());
+                        let fonts_handle = s.spawn(move || {
+                            if scan_fonts {
+                                Some(scan_system_fonts())
+                            } else {
+                                None
+                            }
+                        });
+                        let ffmpeg_ready = avail_handle.join().unwrap_or(false);
+                        let probed_backend = gpu_handle.join().unwrap_or(probe_base);
+                        let available_fonts = fonts_handle.join().unwrap_or(None);
+                        (ffmpeg_ready, probed_backend, available_fonts)
+                    });
+                    let _ = startup_tx.send(StartupProbeResult {
+                        backend: probed_backend,
+                        ffmpeg_ready,
+                        available_fonts,
+                    });
+                    probe_ctx.request_repaint();
+                });
+        }
 
         let (req_tx, req_rx) = crossbeam_channel::unbounded::<DecodeRequest>();
         let (res_tx, res_rx) = crossbeam_channel::unbounded::<DecodeResult>();
 
-        let worker_backend = Arc::clone(&backend);
+        let worker_shared = Arc::clone(&shared_backend);
         let worker_ctx = egui_ctx.clone();
         thread::spawn(move || {
             while let Ok(first) = req_rx.recv() {
-                // Drain stale requests per asset (latest-wins per asset so multi-layer previews all decode)
+                // Drain stale requests per clip (latest-wins per clip so multi-clip same-asset PiP all decode)
                 let mut batch: HashMap<Uuid, DecodeRequest> = HashMap::new();
-                batch.insert(first.asset.id, first);
+                batch.insert(first.clip_id, first);
                 while let Ok(newer) = req_rx.try_recv() {
-                    batch.insert(newer.asset.id, newer);
+                    let clip_id = newer.clip_id;
+                    let new_key = newer.key;
+                    if let Some(dropped) = batch.insert(clip_id, newer) {
+                        if dropped.key != new_key {
+                            let _ = res_tx.send(DecodeResult {
+                                key: dropped.key,
+                                frame: None,
+                            });
+                        }
+                    }
                 }
                 for req in batch.into_values() {
-                    if let Ok(frame) =
-                        worker_backend.decode_frame(&req.asset, req.time_us, req.max_width)
-                    {
-                        let _ = res_tx.send(DecodeResult {
-                            key: req.key,
-                            frame,
-                        });
-                        worker_ctx.request_repaint();
-                    }
+                    let cur_backend =
+                        Arc::clone(&worker_shared.read().unwrap_or_else(|e| e.into_inner()));
+                    let frame = cur_backend
+                        .decode_frame(&req.asset, req.time_us, req.max_width)
+                        .ok();
+                    let _ = res_tx.send(DecodeResult {
+                        key: req.key,
+                        frame,
+                    });
+                    worker_ctx.request_repaint();
                 }
             }
         });
@@ -590,50 +668,60 @@ impl YuiCutApp {
         for _ in 0..import_workers {
             let rx = import_job_rx.clone();
             let tx = import_res_tx.clone();
-            let imp_backend = Arc::clone(&backend);
+            let imp_shared = Arc::clone(&shared_backend);
             let imp_ctx = egui_ctx.clone();
             thread::spawn(move || {
                 while let Ok(job) = rx.recv() {
+                    let cur_backend =
+                        Arc::clone(&imp_shared.read().unwrap_or_else(|e| e.into_inner()));
                     match job {
-                        ImportJob::ProbeAndThumb(path) => match imp_backend.probe_asset(&path) {
-                            Ok(asset) => {
-                                let wants_thumb = asset.has_video || asset.kind == MediaKind::Image;
-                                let asset_for_thumb = if wants_thumb {
-                                    Some(asset.clone())
-                                } else {
-                                    None
-                                };
-                                let _ = tx.send(ImportEvent::AssetProbed(asset));
-                                imp_ctx.request_repaint();
+                        ImportJob::ProbeAndThumb { path, project_gen } => {
+                            match cur_backend.probe_asset(&path) {
+                                Ok(asset) => {
+                                    let wants_thumb =
+                                        asset.has_video || asset.kind == MediaKind::Image;
+                                    let asset_for_thumb = if wants_thumb {
+                                        Some(asset.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let _ = tx.send(ImportEvent::AssetProbed {
+                                        asset,
+                                        project_gen,
+                                    });
+                                    imp_ctx.request_repaint();
 
-                                if let Some(a) = asset_for_thumb {
-                                    let thumb_time = (a.duration_us / 4).min(1_000_000);
-                                    if let Ok(frame) =
-                                        imp_backend.decode_frame(&a, thumb_time, 160)
-                                    {
-                                        let _ = tx.send(ImportEvent::ThumbnailReady {
-                                            asset_id: a.id,
-                                            frame,
-                                        });
-                                        imp_ctx.request_repaint();
+                                    if let Some(a) = asset_for_thumb {
+                                        let thumb_time = (a.duration_us / 4).min(1_000_000);
+                                        if let Ok(frame) =
+                                            cur_backend.decode_frame(&a, thumb_time, 160)
+                                        {
+                                            let _ = tx.send(ImportEvent::ThumbnailReady {
+                                                asset_id: a.id,
+                                                frame,
+                                                project_gen,
+                                            });
+                                            imp_ctx.request_repaint();
+                                        }
                                     }
                                 }
+                                Err(e) => {
+                                    tracing::warn!("Error importando {}: {e}", path.display());
+                                    let _ = tx.send(ImportEvent::Failed { project_gen });
+                                    imp_ctx.request_repaint();
+                                }
                             }
-                            Err(e) => {
-                                tracing::warn!("Error importando {}: {e}", path.display());
-                                let _ = tx.send(ImportEvent::Failed);
-                                imp_ctx.request_repaint();
-                            }
-                        },
-                        ImportJob::ThumbOnly(asset) => {
+                        }
+                        ImportJob::ThumbOnly { asset, project_gen } => {
                             if asset.has_video || asset.kind == MediaKind::Image {
                                 let thumb_time = (asset.duration_us / 4).min(1_000_000);
                                 if let Ok(frame) =
-                                    imp_backend.decode_frame(&asset, thumb_time, 160)
+                                    cur_backend.decode_frame(&asset, thumb_time, 160)
                                 {
                                     let _ = tx.send(ImportEvent::ThumbnailReady {
                                         asset_id: asset.id,
                                         frame,
+                                        project_gen,
                                     });
                                     imp_ctx.request_repaint();
                                 }
@@ -650,12 +738,14 @@ impl YuiCutApp {
         for _ in 0..analysis_workers {
             let rx = asset_job_rx.clone();
             let tx = asset_meta_tx.clone();
-            let meta_backend = Arc::clone(&backend);
+            let meta_shared = Arc::clone(&shared_backend);
             let meta_ctx = egui_ctx.clone();
             thread::spawn(move || {
                 while let Ok(asset) = rx.recv() {
+                    let cur_backend =
+                        Arc::clone(&meta_shared.read().unwrap_or_else(|e| e.into_inner()));
                     if asset.has_audio {
-                        if let Ok(peaks) = extract_audio_waveform(&meta_backend.ffmpeg_path, &asset)
+                        if let Ok(peaks) = extract_audio_waveform(&cur_backend.ffmpeg_path, &asset)
                         {
                             let _ = tx.send(AssetAnalysisEvent::Waveform {
                                 asset_id: asset.id,
@@ -668,7 +758,7 @@ impl YuiCutApp {
                         for t in
                             filmstrip_timestamps(asset.duration_us, asset.kind == MediaKind::Image)
                         {
-                            if let Ok(frame) = meta_backend.decode_frame(&asset, t, 160) {
+                            if let Ok(frame) = cur_backend.decode_frame(&asset, t, 160) {
                                 let _ = tx.send(AssetAnalysisEvent::FilmstripFrame {
                                     asset_id: asset.id,
                                     time_us: t,
@@ -685,27 +775,39 @@ impl YuiCutApp {
         let proxies_dir = persistence::default_proxies_dir();
         let (proxy_job_tx, proxy_job_rx) = crossbeam_channel::unbounded::<ProxyJob>();
         let (proxy_res_tx, proxy_res_rx) = crossbeam_channel::unbounded::<ProxyEvent>();
-        let proxy_ffmpeg = backend.ffmpeg_path.clone();
+        let proxy_shared = Arc::clone(&shared_backend);
         let proxy_ctx = egui_ctx.clone();
         let _ = thread::Builder::new()
             .name("yuicut-proxy-worker".into())
             .spawn(move || {
                 while let Ok(job) = proxy_job_rx.recv() {
+                    let cur_backend =
+                        Arc::clone(&proxy_shared.read().unwrap_or_else(|e| e.into_inner()));
                     match yuicut_media::generate_video_proxy(
-                        &proxy_ffmpeg,
+                        &cur_backend.ffmpeg_path,
                         &job.src_path,
                         &job.dst_path,
                     ) {
                         Ok(()) => {
+                            let (width, height) = cur_backend
+                                .probe_asset(&job.dst_path)
+                                .map(|a| (a.width, a.height))
+                                .unwrap_or((0, 0));
                             let _ = proxy_res_tx.send(ProxyEvent::Ready {
                                 asset_id: job.asset_id,
                                 proxy_path: job.dst_path,
+                                width,
+                                height,
+                                proxy_cache_gen: job.proxy_cache_gen,
+                                project_gen: job.project_gen,
                             });
                         }
                         Err(e) => {
                             let _ = proxy_res_tx.send(ProxyEvent::Failed {
                                 asset_id: job.asset_id,
                                 error: e.to_string(),
+                                proxy_cache_gen: job.proxy_cache_gen,
+                                project_gen: job.project_gen,
                             });
                         }
                     }
@@ -768,7 +870,10 @@ impl YuiCutApp {
             loaded_font_families: HashMap::new(),
             font_defs: egui::FontDefinitions::default(),
             backend,
+            shared_backend,
             ffmpeg_ready,
+            startup_probing: true,
+            startup_probe_rx: Some(startup_rx),
             available_gpu_codecs,
             cpu_threads,
             decode_tx: req_tx,
@@ -783,6 +888,8 @@ impl YuiCutApp {
             proxies_dir,
             proxy_paths: HashMap::new(),
             proxy_generating: HashSet::new(),
+            proxy_cache_gen: 0,
+            project_gen: 0,
             proxy_job_tx,
             proxy_res_rx,
             frame_cache: FrameCache::new(128),
@@ -828,6 +935,128 @@ impl YuiCutApp {
         }
     }
 
+    fn apply_startup_probe_result(&mut self, res: StartupProbeResult) {
+        let is_running = self.is_export_running();
+        let probed = Arc::new(res.backend);
+        self.ffmpeg_ready = res.ffmpeg_ready;
+        self.available_gpu_codecs = probed.available_gpu_codecs();
+        if !is_running {
+            if !self.export_modal.user_selected_cpu {
+                self.export_modal.codec = self
+                    .available_gpu_codecs
+                    .first()
+                    .map(|g| g.codec)
+                    .unwrap_or(ExportCodec::H264Cpu);
+            }
+            if !self.available_gpu_codecs.is_empty()
+                && matches!(
+                    self.export_modal.state,
+                    ExportState::GpuUnavailableAskCpu { .. }
+                )
+            {
+                self.export_modal.state = ExportState::Idle;
+            }
+        }
+        if let Ok(mut guard) = self.shared_backend.write() {
+            *guard = Arc::clone(&probed);
+        }
+        self.backend = probed;
+        if let Some(fonts) = res.available_fonts {
+            self.available_fonts = fonts;
+        }
+    }
+
+    pub fn finish_startup_probe_blocking(&mut self) {
+        if !self.startup_probing {
+            return;
+        }
+        let rx = self.startup_probe_rx.take();
+        let res = rx.and_then(|r| r.recv().ok());
+        self.startup_probing = false;
+        if let Some(res) = res {
+            self.apply_startup_probe_result(res);
+        }
+    }
+
+    pub fn recheck_ffmpeg(&mut self) {
+        self.startup_probing = false;
+        self.startup_probe_rx = None;
+        let discovered = Arc::new(FfmpegCliBackend::discover());
+        let is_running = self.is_export_running();
+        let no_ffmpeg_msg = self.t().export_err_no_ffmpeg;
+        self.ffmpeg_ready = discovered.is_available();
+        self.available_gpu_codecs = discovered.available_gpu_codecs();
+        if !is_running {
+            if !self.export_modal.user_selected_cpu {
+                self.export_modal.codec = self
+                    .available_gpu_codecs
+                    .first()
+                    .map(|g| g.codec)
+                    .unwrap_or(ExportCodec::H264Cpu);
+            }
+            if !self.available_gpu_codecs.is_empty()
+                && matches!(
+                    self.export_modal.state,
+                    ExportState::GpuUnavailableAskCpu { .. }
+                )
+            {
+                self.export_modal.state = ExportState::Idle;
+            }
+            if self.ffmpeg_ready
+                && matches!(&self.export_modal.state, ExportState::Error(msg) if msg == no_ffmpeg_msg)
+            {
+                self.export_modal.state = ExportState::Idle;
+            }
+        }
+        if let Ok(mut guard) = self.shared_backend.write() {
+            *guard = Arc::clone(&discovered);
+        }
+        self.backend = discovered;
+        self.pending_keys.clear();
+        if self.ffmpeg_ready {
+            let missing_thumbs: Vec<MediaAsset> = self
+                .project
+                .assets
+                .iter()
+                .filter(|a| {
+                    (a.has_video || a.kind == MediaKind::Image)
+                        && !self.missing_asset_ids.contains(&a.id)
+                        && !self.thumb_textures.contains_key(&a.id)
+                })
+                .cloned()
+                .collect();
+            for asset in missing_thumbs {
+                self.queue_thumbnail(asset);
+            }
+            let missing_analysis: HashSet<Uuid> = self
+                .project
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .filter_map(|c| c.asset_id())
+                .filter(|id| {
+                    if self.missing_asset_ids.contains(id) {
+                        return false;
+                    }
+                    let Some(asset) = self.project.find_asset(*id) else {
+                        return false;
+                    };
+                    let needs_wave = asset.has_audio && !self.audio_waveforms.contains_key(id);
+                    let needs_strip = (asset.has_video || asset.kind == MediaKind::Image)
+                        && !self.filmstrip_textures.contains_key(id);
+                    needs_wave || needs_strip
+                })
+                .collect();
+            for id in missing_analysis {
+                self.analyzed_asset_ids.remove(&id);
+                self.ensure_asset_analyzed(id);
+            }
+            if self.is_playing {
+                self.restart_audio_from_playhead();
+            }
+        }
+    }
+
     pub fn font_family_for_path(
         &mut self,
         ctx: &Context,
@@ -837,9 +1066,11 @@ impl YuiCutApp {
             return egui::FontFamily::Proportional;
         };
         if let Some(fam) = self.loaded_font_families.get(path_str) {
-            return egui::FontFamily::Name(fam.clone().into());
+            return fam.clone();
         }
         let Ok(bytes) = std::fs::read(path_str) else {
+            self.loaded_font_families
+                .insert(path_str.to_string(), egui::FontFamily::Proportional);
             return egui::FontFamily::Proportional;
         };
         let fam_name = format!("user_font_{}", self.loaded_font_families.len());
@@ -851,13 +1082,12 @@ impl YuiCutApp {
         if let Some(defaults) = self.font_defs.families.get(&egui::FontFamily::Proportional) {
             chain.extend(defaults.iter().cloned());
         }
-        self.font_defs
-            .families
-            .insert(egui::FontFamily::Name(fam_name.clone().into()), chain);
+        let family = egui::FontFamily::Name(fam_name.into());
+        self.font_defs.families.insert(family.clone(), chain);
         ctx.set_fonts(self.font_defs.clone());
         self.loaded_font_families
-            .insert(path_str.to_string(), fam_name.clone());
-        egui::FontFamily::Name(fam_name.into())
+            .insert(path_str.to_string(), family.clone());
+        family
     }
 
     pub fn poll_background_tasks(&mut self, ctx: &Context) {
@@ -871,21 +1101,49 @@ impl YuiCutApp {
             }
         }
 
+        let mut startup_done = false;
+        let mut startup_result = None;
+        if let Some(rx) = &self.startup_probe_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    startup_result = Some(res);
+                    startup_done = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    startup_done = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if startup_done {
+            self.startup_probing = false;
+            self.startup_probe_rx = None;
+        }
+        if let Some(res) = startup_result {
+            self.apply_startup_probe_result(res);
+            ctx.request_repaint();
+        }
+
         // 1. Poll decoded frames (insert into cache & clear pending keys)
         while let Ok(res) = self.decode_rx.try_recv() {
             self.pending_keys.remove(&res.key);
             if self.project.find_asset(res.key.asset_id).is_none() {
                 continue;
             }
-            let img = Arc::new(rgba_frame_to_color_image(&res.frame));
-            self.frame_cache.insert(res.key, Arc::clone(&img));
+            if let Some(frame) = res.frame {
+                let img = Arc::new(rgba_frame_to_color_image(&frame));
+                self.frame_cache.insert(res.key, Arc::clone(&img));
+            }
         }
 
         // 1a. Poll parallel background media imports & thumbnails
         let mut imported_any = false;
         while let Ok(ev) = self.import_res_rx.try_recv() {
             match ev {
-                ImportEvent::AssetProbed(asset) => {
+                ImportEvent::AssetProbed { asset, project_gen } => {
+                    if project_gen != self.project_gen {
+                        continue;
+                    }
                     self.pending_imports = self.pending_imports.saturating_sub(1);
                     let asset_id = asset.id;
                     let should_auto_proxy = self.prefs.auto_proxy_over_1080p
@@ -897,7 +1155,14 @@ impl YuiCutApp {
                     }
                     imported_any = true;
                 }
-                ImportEvent::ThumbnailReady { asset_id, frame } => {
+                ImportEvent::ThumbnailReady {
+                    asset_id,
+                    frame,
+                    project_gen,
+                } => {
+                    if project_gen != self.project_gen {
+                        continue;
+                    }
                     if self.project.find_asset(asset_id).is_none() {
                         continue;
                     }
@@ -909,7 +1174,10 @@ impl YuiCutApp {
                     );
                     self.thumb_textures.insert(asset_id, tex);
                 }
-                ImportEvent::Failed => {
+                ImportEvent::Failed { project_gen } => {
+                    if project_gen != self.project_gen {
+                        continue;
+                    }
                     self.pending_imports = self.pending_imports.saturating_sub(1);
                 }
             }
@@ -926,16 +1194,32 @@ impl YuiCutApp {
                 ProxyEvent::Ready {
                     asset_id,
                     proxy_path,
+                    width,
+                    height,
+                    proxy_cache_gen,
+                    project_gen,
                 } => {
+                    if proxy_cache_gen != self.proxy_cache_gen || project_gen != self.project_gen {
+                        continue;
+                    }
                     self.proxy_generating.remove(&asset_id);
                     if self.project.find_asset(asset_id).is_some() && proxy_path.is_file() {
-                        self.proxy_paths.insert(asset_id, proxy_path);
+                        self.proxy_paths
+                            .insert(asset_id, (proxy_path, width, height));
                         if self.prefs.use_proxies {
                             ready_proxies.push(asset_id);
                         }
                     }
                 }
-                ProxyEvent::Failed { asset_id, error } => {
+                ProxyEvent::Failed {
+                    asset_id,
+                    error,
+                    proxy_cache_gen,
+                    project_gen,
+                } => {
+                    if proxy_cache_gen != self.proxy_cache_gen || project_gen != self.project_gen {
+                        continue;
+                    }
                     self.proxy_generating.remove(&asset_id);
                     tracing::warn!("proxy generation failed for {}: {}", asset_id, error);
                 }
@@ -978,44 +1262,64 @@ impl YuiCutApp {
         // 2. Poll export progress
         if let Some(rx) = &self.export_rx {
             let mut finished = false;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    Ok(prog) => {
-                        if prog.fraction >= 1.0 {
-                            let out_path = self
-                                .export_modal
-                                .active_export_path
-                                .clone()
-                                .or_else(|| self.export_modal.resolved_output_path())
-                                .unwrap_or_else(|| PathBuf::from("export.mp4"));
-                            let file_size_bytes =
-                                std::fs::metadata(&out_path).ok().map(|m| m.len());
-                            self.export_modal.state = ExportState::Done {
-                                output_path: out_path,
-                                file_size_bytes,
-                            };
-                            export::play_export_complete_sound();
-                            finished = true;
-                        } else {
-                            self.export_modal.state = ExportState::Running { progress: prog };
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => match msg {
+                        Ok(prog) => {
+                            if prog.fraction >= 1.0 {
+                                let out_path = self
+                                    .export_modal
+                                    .active_export_path
+                                    .clone()
+                                    .or_else(|| self.export_modal.resolved_output_path())
+                                    .unwrap_or_else(|| PathBuf::from("export.mp4"));
+                                let file_size_bytes =
+                                    std::fs::metadata(&out_path).ok().map(|m| m.len());
+                                self.export_modal.state = ExportState::Done {
+                                    output_path: out_path,
+                                    file_size_bytes,
+                                };
+                                export::play_export_complete_sound();
+                                finished = true;
+                                break;
+                            } else {
+                                self.export_modal.state = ExportState::Running { progress: prog };
+                            }
                         }
-                    }
-                    Err(err) => {
-                        if err.contains(EXPORT_CANCELLED_ERR)
-                            || self
-                                .export_cancel
-                                .as_ref()
-                                .is_some_and(|h| h.is_cancelled())
+                        Err(err) => {
+                            if err.contains(EXPORT_CANCELLED_ERR)
+                                || self
+                                    .export_cancel
+                                    .as_ref()
+                                    .is_some_and(|h| h.is_cancelled())
+                            {
+                                self.export_modal.state = ExportState::Cancelled;
+                            } else if let Some(reason) = err.strip_prefix("GPU_EXPORT_FAILED:") {
+                                self.export_modal.state = ExportState::GpuUnavailableAskCpu {
+                                    reason: reason.trim().to_string(),
+                                };
+                            } else {
+                                self.export_modal.state = ExportState::Error(err);
+                            }
+                            finished = true;
+                            break;
+                        }
+                    },
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        if self
+                            .export_cancel
+                            .as_ref()
+                            .is_some_and(|h| h.is_cancelled())
                         {
                             self.export_modal.state = ExportState::Cancelled;
-                        } else if let Some(reason) = err.strip_prefix("GPU_EXPORT_FAILED:") {
-                            self.export_modal.state = ExportState::GpuUnavailableAskCpu {
-                                reason: reason.trim().to_string(),
-                            };
-                        } else {
-                            self.export_modal.state = ExportState::Error(err);
+                        } else if matches!(self.export_modal.state, ExportState::Running { .. }) {
+                            self.export_modal.state = ExportState::Error(
+                                "Export thread terminated unexpectedly".to_string(),
+                            );
                         }
                         finished = true;
+                        break;
                     }
                 }
             }
@@ -1351,5 +1655,86 @@ mod tests {
 
         prefs.clear_recent_projects();
         assert!(prefs.recent_projects.is_empty());
+    }
+
+    #[test]
+    fn test_close_gaps_does_not_shift_text_track_clips() {
+        let ctx = egui::Context::default();
+        let mut app = YuiCutApp::new_for_test(ctx);
+        app.auto_close_gaps = true;
+        let text_ti = app.project.first_track_index(TrackKind::Text).unwrap();
+        let clip_id = yuicut_core::add_text_clip_to_track(
+            &mut app.project,
+            text_ti,
+            "Title",
+            TextStyle::title_center("Hola"),
+            secs_to_us(10.0),
+            secs_to_us(4.0),
+        )
+        .unwrap();
+        app.playhead_us = secs_to_us(12.0);
+        yuicut_core::trim_clip_right(&mut app.project, clip_id, secs_to_us(12.0)).unwrap();
+
+        app.close_gaps_and_focus_playhead(text_ti);
+
+        let (_, clip) = app.project.find_clip(clip_id).unwrap();
+        assert_eq!(clip.timeline_start_us, secs_to_us(10.0));
+        assert_eq!(clip.duration_us, secs_to_us(2.0));
+        assert_eq!(app.playhead_us, secs_to_us(12.0));
+    }
+
+    #[test]
+    fn test_copy_paste_clips_via_egui_events() {
+        let ctx = egui::Context::default();
+        let mut app = YuiCutApp::new_for_test(ctx.clone());
+        let text_ti = app.project.first_track_index(TrackKind::Text).unwrap();
+        let clip_id = yuicut_core::add_text_clip_to_track(
+            &mut app.project,
+            text_ti,
+            "Title",
+            TextStyle::title_center("Hola"),
+            secs_to_us(2.0),
+            secs_to_us(3.0),
+        )
+        .unwrap();
+        app.project.tracks[text_ti].clips[0].transition_in = Some(yuicut_core::ClipTransition {
+            kind: yuicut_core::TransitionKind::Crossfade,
+            duration_us: 500_000,
+        });
+        app.select_single_clip(clip_id);
+
+        // Simulate egui-winit emitting Event::Copy (without Event::Key(Key::C))
+        let mut copy_input = egui::RawInput::default();
+        copy_input.events.push(egui::Event::Copy);
+        let copy_out = ctx.run(copy_input, |ctx| {
+            let has_copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+            assert!(has_copy);
+            app.copy_selected_clips();
+        });
+        assert_eq!(app.clipboard_clips.len(), 1);
+        assert!(copy_out.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(s) if s == "yuicut:clips:1"
+        )));
+
+        // Simulate egui-winit emitting Event::Paste at playhead 8s (without Event::Key(Key::V))
+        app.playhead_us = secs_to_us(8.0);
+        let mut paste_input = egui::RawInput::default();
+        paste_input
+            .events
+            .push(egui::Event::Paste("yuicut:clips:1".into()));
+        let _ = ctx.run(paste_input, |ctx| {
+            let has_paste =
+                ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            assert!(has_paste);
+            app.paste_clipboard_clips();
+        });
+
+        assert_eq!(app.project.tracks[text_ti].clips.len(), 2);
+        let pasted = &app.project.tracks[text_ti].clips[1];
+        assert_ne!(pasted.id, clip_id);
+        assert_eq!(pasted.timeline_start_us, secs_to_us(8.0));
+        assert_eq!(pasted.duration_us, secs_to_us(3.0));
+        assert_eq!(pasted.transition_in, None);
     }
 }

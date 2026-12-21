@@ -97,10 +97,12 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
     // Pre-resolve custom font families for active text clips before borrowing painter/project
     let mut text_font_families: std::collections::HashMap<uuid::Uuid, FontFamily> =
         std::collections::HashMap::new();
-    for item in &active_clips {
-        if let ClipContent::Text(ref style) = item.clip.content {
-            let fam = app.font_family_for_path(ctx, style.font_path.as_deref());
-            text_font_families.insert(item.clip.id, fam);
+    if active_clips.iter().any(|c| c.track_kind == TrackKind::Text) {
+        for item in &active_clips {
+            if let ClipContent::Text(ref style) = item.clip.content {
+                let fam = app.font_family_for_path(ctx, style.font_path.as_deref());
+                text_font_families.insert(item.clip.id, fam);
+            }
         }
     }
 
@@ -145,7 +147,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             vp_painter.text(
                 Pos2::new(center.x, center.y + 4.0),
                 Align2::CENTER_CENTER,
-                "YuiCut · Preview 16:9",
+                t.preview_empty_title,
                 FontId::proportional(13.0),
                 TEXT_MUTED,
             );
@@ -194,10 +196,15 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             }
         }
 
+        let modal_open = app.export_modal.open
+            || app.preferences_modal_open
+            || app.help_modal_open
+            || app.pending_confirm.is_some()
+            || app.pending_autosave_recovery;
         let mut just_started_editing = false;
         if primary_double_clicked
             && !ctx.memory(|m| m.any_popup_open())
-            && !app.export_modal.open
+            && !modal_open
         {
             if let Some(pos) = latest_pos {
                 if vp_rect.contains(pos) {
@@ -235,8 +242,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                             app.stop_playback();
                             app.preview_text_drag = None;
                             app.preview_clip_drag = None;
-                            app.selected_clip_id = Some(layout.clip_id);
-                            app.selected_media_ids.clear();
+                            app.select_single_clip(layout.clip_id);
                             app.editing_preview_text = Some(PreviewTextEdit {
                                 clip_id: layout.clip_id,
                                 snapshot_pushed: false,
@@ -254,7 +260,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             && !just_started_editing
             && app.editing_preview_text.is_none()
             && !ctx.memory(|m| m.any_popup_open())
-            && !app.export_modal.open
+            && !modal_open
             && vp_resp.is_pointer_button_down_on()
         {
             if let Some(pos) = latest_pos {
@@ -288,8 +294,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                     }
                 }
                 if let Some(layout) = hit {
-                    app.selected_clip_id = Some(layout.clip_id);
-                    app.selected_media_ids.clear();
+                    app.select_single_clip(layout.clip_id);
                     app.preview_clip_drag = None;
                     if !app.project.tracks[layout.track_index].locked {
                         app.preview_text_drag = Some(PreviewTextDrag {
@@ -857,12 +862,12 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                         let new_label: String = text_buf
                             .lines()
                             .find(|l| !l.trim().is_empty())
-                            .unwrap_or("Texto")
+                            .unwrap_or(t.insp_kind_text)
                             .chars()
                             .take(24)
                             .collect();
                         clip_mut.label = if new_label.is_empty() {
-                            "Texto".into()
+                            t.insp_kind_text.into()
                         } else {
                             new_label
                         };
@@ -1089,13 +1094,18 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                     TEXT_MUTED,
                                 );
                                 const SEGMENTS: usize = 12;
+                                const SEG_THRESHOLDS: [f32; 12] = [
+                                    0.06, 0.17, 0.27, 0.38, 0.48, 0.56, 0.65, 0.73, // 8 green: -45 dB .. ~-12 dB
+                                    0.76, 0.875,                                     // 2 yellow: -12 dB .. -3 dB
+                                    0.9375, 0.99,                                    // 2 red: > -3 dB .. 0 dB
+                                ];
                                 let draw_vu_bar = |rect: Rect, level: f32| {
                                     let lvl = level.clamp(0.0, 1.0);
                                     let gap = 1.5_f32;
                                     let seg_w = ((rect.width() - gap * (SEGMENTS - 1) as f32)
                                         / SEGMENTS as f32)
                                         .max(1.0);
-                                    for i in 0..SEGMENTS {
+                                    for (i, &threshold) in SEG_THRESHOLDS.iter().enumerate() {
                                         let (r, g, b) = if i < 8 {
                                             (46, 196, 118)
                                         } else if i < 10 {
@@ -1103,7 +1113,6 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                         } else {
                                             (239, 68, 68)
                                         };
-                                        let threshold = (i as f32 + 0.35) / SEGMENTS as f32;
                                         let lit = lvl >= threshold;
                                         let col = if lit {
                                             Color32::from_rgb(r, g, b)
@@ -1195,7 +1204,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 14.0,
                                 true,
                                 false,
-                                "-1 frame",
+                                t.preview_step_back_tip,
                             )
                             .clicked()
                             {
@@ -1230,7 +1239,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 14.0,
                                 true,
                                 false,
-                                "+1 frame",
+                                t.preview_step_forward_tip,
                             )
                             .clicked()
                             {

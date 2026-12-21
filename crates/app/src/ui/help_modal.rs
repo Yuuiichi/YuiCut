@@ -104,12 +104,12 @@ pub fn show_help_modal(app: &mut YuiCutApp, ctx: &Context) {
                     match app.help_modal_tab {
                         HelpModalTab::Shortcuts => {
                             let rows: [(&str, &str); 14] = [
-                                ("Space", t.help_sc_play_pause),
+                                (t.help_key_space, t.help_sc_play_pause),
                                 ("J / K / L", t.help_sc_jkl),
-                                ("Left / Right", t.help_sc_step),
-                                ("Home / End", t.help_sc_home_end),
+                                (t.help_key_left_right, t.help_sc_step),
+                                (t.help_key_home_end, t.help_sc_home_end),
                                 ("S / Ctrl+B", t.help_sc_split),
-                                ("Del", t.help_sc_delete),
+                                (t.help_key_del, t.help_sc_delete),
                                 ("Ctrl+Z / Ctrl+Y", t.help_sc_undo_redo),
                                 ("Ctrl+C / V / D", t.help_sc_copy_paste),
                                 ("I / O / Alt+X", t.help_sc_range),

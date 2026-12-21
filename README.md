@@ -9,7 +9,7 @@
   <a href="https://ko-fi.com/yuuiichi"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Ko-fi" /></a>
 </p>
 
-> **Beta:** `v0.2.0-beta`
+> **Latest stable release:** [`v1.0.0`](https://github.com/Yuuiichi/YuiCut/releases/latest) — portable Windows x64.
 
 A native **Rust** desktop video editor (`eframe`/`egui` + `wgpu` + FFmpeg) focused on speed, low resource usage, and a clean dark interface inspired by modern professional editors.
 
@@ -29,7 +29,13 @@ Future additions will focus on Quality-of-Life (QoL) improvements and standard v
   <img src="assets/screenshots/export-modal.png" alt="YuiCut Smart MP4 Export Modal with GPU Detection and Discord Compression" width="460" />
 </p>
 
-## Current Features (v0.2.0-beta)
+## Download
+
+1. Go to the [latest release](https://github.com/Yuuiichi/YuiCut/releases/latest) and download `YuiCut-v1.0.0-windows-x64.zip`.
+2. Extract it anywhere (no installer needed).
+3. Run `YuiCut.exe` — FFmpeg is already bundled in `bin/`.
+
+## Features
 
 - **Smooth original-quality preview & 720p proxies**: streaming playback (up to 60 fps depending on the source), synchronized audio with a **stereo VU meter (L/R)**, frame snapshot export (PNG/JPG), and on-demand or automatic (>1080p) **720p proxy generation**.
 - **Social-ready canvas & video controls**:
@@ -54,9 +60,10 @@ Future additions will focus on Quality-of-Life (QoL) improvements and standard v
 - **Media Library**:
   - Import via button, clicking empty space, or dragging files from Windows Explorer.
   - Marquee multi-selection, type and date sorting (ascending/descending), in-timeline usage badge, double-click to append to the timeline, and safe deletion (`Delete`) from both Media and the timeline.
-- **Smart MP4 Export**:
+- **Smart Export (MP4 H.264 / H.265, MP3, WAV)**:
+  - Export video as **MP4 H.264** or **MP4 H.265 (HEVC)**, or export audio only as **MP3** or **WAV**.
   - Base resolution and FPS automatically detected from your edited clip.
-  - Automatic hardware acceleration detection tailored to your PC (**NVENC**, **Media Foundation HW**, **AMF**, **QSV**), with an explicit confirmation prompt before falling back to CPU (`libx264`).
+  - Automatic hardware acceleration detection tailored to your PC (**NVENC**, **Media Foundation HW**, **AMF**, **QSV**), with an explicit confirmation prompt before falling back to CPU (`libx264` / `libx265`).
   - Optional automatic **Discord compression** (only triggered if the output exceeds 20 MB).
   - Windows completion sound notification and an **Open folder** button.
 
@@ -99,15 +106,18 @@ cargo test --workspace
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
 | `Ctrl + S` | Save project (`.yuicut.json`) |
 | `←` / `→` | Step backward / forward 1 frame |
+| `Home` / `End` | Jump to start / end of timeline |
+| `F1` | Keyboard shortcuts help |
+| `Ctrl + ,` | Preferences |
 | `Scroll wheel` on time ruler | Zoom timeline in / out |
 | `Double-click` on media item | Append clip to end of timeline |
 | `Double-click` on text (preview) | Edit text in place |
 | `Double-click` on clip (timeline) | Open clip in Inspector |
 
-## Beta Notes
+## Notes
 
-- The default project format is `.yuicut.json` (older `.ocut.json` projects continue to open seamlessly).
-- Portable Windows x64 distribution: includes `YuiCut.exe` alongside `bin/ffmpeg.exe` + `bin/ffprobe.exe` in the same folder.
+- The project format is `.yuicut.json` (older `.ocut.json` projects continue to open seamlessly).
+- Portable Windows x64 distribution: includes `YuiCut.exe` alongside `bin/ffmpeg.exe` + `bin/ffprobe.exe` in the same folder. If FFmpeg is missing, YuiCut shows a banner with a **Re-check** button.
 
 ## Contributing
 

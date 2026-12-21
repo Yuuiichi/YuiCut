@@ -455,6 +455,7 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
         return;
     };
     let track_kind = app.project.tracks[track_idx].kind;
+    let track_locked = app.project.tracks[track_idx].locked;
     let original = clip_snapshot.clone();
     let mut edited = original.clone();
     let fps = app.project.fps;
@@ -536,6 +537,7 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
         });
 
         // 2. Content-specific primary cards
+        ui.add_enabled_ui(!track_locked, |ui| {
         if edited.is_text() {
             // Card A: Contenido y estilo (PRIMARY for text)
             let mut text_label_update: Option<String> = None;
@@ -559,7 +561,7 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                                 .text
                                 .lines()
                                 .next()
-                                .unwrap_or("Texto")
+                                .unwrap_or(t.insp_kind_text)
                                 .chars()
                                 .take(24)
                                 .collect(),
@@ -609,11 +611,11 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                         }
                         ui.add_space(4.0);
                         let swatches: [([u8; 4], &str); 5] = [
-                            ([255, 255, 255, 255], "Blanco"),
-                            ([250, 204, 21, 255], "Amarillo"),
-                            ([192, 132, 252, 255], "Morado"),
-                            ([56, 189, 248, 255], "Cian"),
-                            ([17, 24, 39, 255], "Negro"),
+                            ([255, 255, 255, 255], t.insp_swatch_white),
+                            ([250, 204, 21, 255], t.insp_swatch_yellow),
+                            ([192, 132, 252, 255], t.insp_swatch_purple),
+                            ([56, 189, 248, 255], t.insp_swatch_cyan),
+                            ([17, 24, 39, 255], t.insp_swatch_black),
                         ];
                         for (rgba, name) in swatches {
                             if color_swatch(ui, style.color, rgba, name) {
@@ -1087,9 +1089,17 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                         let proj_aspect =
                             app.project.width.max(1) as f32 / app.project.height.max(1) as f32;
                         let asset_aspect = a.width as f32 / a.height as f32;
-                        (proj_aspect / asset_aspect)
-                            .max(asset_aspect / proj_aspect)
-                            .clamp(0.1, 4.0)
+                        let (cl, cr, ct, cb) = edited.transform.clamped_crop();
+                        let vis_w = (1.0 - cl - cr).max(0.01);
+                        let vis_h = (1.0 - ct - cb).max(0.01);
+                        let (fit_w_ratio, fit_h_ratio) = if proj_aspect > asset_aspect {
+                            (asset_aspect / proj_aspect, 1.0)
+                        } else {
+                            (1.0, proj_aspect / asset_aspect)
+                        };
+                        let scale_x = 1.0 / (fit_w_ratio * vis_w);
+                        let scale_y = 1.0 / (fit_h_ratio * vis_h);
+                        scale_x.max(scale_y).clamp(0.1, 4.0)
                     })
                     .unwrap_or(1.0);
 
@@ -1124,7 +1134,7 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                     let mut px_pct = edited.transform.pos_x * 100.0;
                     let px_res = inspector_slider_row(
                         ui,
-                        "Pos X",
+                        t.insp_pos_x,
                         &mut px_pct,
                         -100.0..=100.0,
                         0,
@@ -1143,7 +1153,7 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                     let mut py_pct = edited.transform.pos_y * 100.0;
                     let py_res = inspector_slider_row(
                         ui,
-                        "Pos Y",
+                        t.insp_pos_y,
                         &mut py_pct,
                         -100.0..=100.0,
                         0,
@@ -1404,9 +1414,12 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                 &mut active_continuous_key,
             );
         }
+        });
     });
 
-    if let Some((new_tr, is_discrete, cont_key)) = pending_transition_edit {
+    if track_locked {
+        app.sync_inspector_edit_session(clip_id, None);
+    } else if let Some((new_tr, is_discrete, cont_key)) = pending_transition_edit {
         app.set_clip_transition_with_undo(clip_id, new_tr, is_discrete, cont_key);
     } else if changed {
         let audio_needs_restart = edited.volume != original.volume

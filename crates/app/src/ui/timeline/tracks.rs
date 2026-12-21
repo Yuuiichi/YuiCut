@@ -223,8 +223,8 @@ pub(super) fn draw_tracks_and_clips(
                 header_bg_resp.context_menu(build_track_menu);
 
                 let header_inner_raw = Rect::from_min_max(
-                    Pos2::new(header_rect.left() + 17.0, header_rect.top() + 4.0),
-                    Pos2::new(header_rect.right() - 8.0, header_rect.bottom() - 4.0),
+                    Pos2::new(header_rect.left() + 16.0, header_rect.top() + 3.0),
+                    Pos2::new(header_rect.right() - 10.0, header_rect.bottom() - 3.0),
                 );
                 let header_clip = header_inner_raw.intersect(body_clip_rect);
                 if header_clip.height() >= 18.0 {
@@ -237,6 +237,20 @@ pub(super) fn draw_tracks_and_clips(
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
                             ui.horizontal_centered(|ui| {
+                                let btn_side = header_inner_raw.height().clamp(18.0, 22.0);
+                                let collapse_sz = Vec2::splat(btn_side.min(20.0));
+                                let micro_sz = Vec2::splat(btn_side);
+                                let right_btn_count = if track.kind == TrackKind::Audio {
+                                    2
+                                } else {
+                                    3
+                                };
+                                let right_w = right_btn_count as f32 * btn_side
+                                    + (right_btn_count - 1) as f32 * 4.0;
+                                let max_name_w =
+                                    (header_inner_raw.width() - collapse_sz.x - 4.0 - 4.0 - right_w)
+                                        .max(20.0);
+
                                 let collapse_icon = if track.collapsed {
                                     Icon::ChevronRight
                                 } else {
@@ -245,7 +259,7 @@ pub(super) fn draw_tracks_and_clips(
                                 let collapse_resp = icon_button(
                                     ui,
                                     collapse_icon,
-                                    Vec2::new(20.0, 20.0),
+                                    collapse_sz,
                                     12.0,
                                     true,
                                     false,
@@ -261,15 +275,18 @@ pub(super) fn draw_tracks_and_clips(
                                 }
                                 collapse_resp.context_menu(build_track_menu);
 
-                                ui.label(
-                                    RichText::new(&track.name)
-                                        .strong()
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
+                                ui.add_sized(
+                                    Vec2::new(max_name_w, btn_side),
+                                    egui::Label::new(
+                                        RichText::new(&track.name)
+                                            .strong()
+                                            .size(12.5)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
                                 );
 
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let micro_sz = Vec2::new(22.0, 22.0);
                                     let lck_icon = if track.locked {
                                         Icon::Lock
                                     } else {
@@ -318,6 +335,25 @@ pub(super) fn draw_tracks_and_clips(
                                             toggle_mute = Some(ti);
                                         }
                                         spk_resp.context_menu(build_track_menu);
+                                    } else {
+                                        let plus_resp = icon_button(
+                                            ui,
+                                            Icon::Plus,
+                                            micro_sz,
+                                            13.0,
+                                            !track.locked,
+                                            false,
+                                            if track.locked {
+                                                t.tl_track_locked_tip
+                                            } else {
+                                                t.tl_add_text_tip
+                                            },
+                                        );
+                                        any_header_btn_hovered |= plus_resp.hovered();
+                                        if plus_resp.clicked() {
+                                            add_text_on_track = Some(ti);
+                                        }
+                                        plus_resp.context_menu(build_track_menu);
                                     }
 
                                     if track.kind != TrackKind::Audio {
@@ -345,27 +381,6 @@ pub(super) fn draw_tracks_and_clips(
                                         }
                                         eye_resp.context_menu(build_track_menu);
                                     }
-
-                                    if track.kind == TrackKind::Text {
-                                        let plus_resp = icon_button(
-                                            ui,
-                                            Icon::Plus,
-                                            micro_sz,
-                                            13.0,
-                                            !track.locked,
-                                            false,
-                                            if track.locked {
-                                                t.tl_track_locked_tip
-                                            } else {
-                                                t.tl_add_text_tip
-                                            },
-                                        );
-                                        any_header_btn_hovered |= plus_resp.hovered();
-                                        if plus_resp.clicked() {
-                                            add_text_on_track = Some(ti);
-                                        }
-                                        plus_resp.context_menu(build_track_menu);
-                                    }
                                 });
                             });
                         },
@@ -377,13 +392,16 @@ pub(super) fn draw_tracks_and_clips(
             }
 
             if let Some(ti) = toggle_hide {
+                app.push_undo_snapshot();
                 app.project.tracks[ti].hidden = !app.project.tracks[ti].hidden;
             }
             if let Some(ti) = toggle_mute {
+                app.push_undo_snapshot();
                 app.project.tracks[ti].muted = !app.project.tracks[ti].muted;
                 app.restart_audio_from_playhead();
             }
             if let Some(ti) = toggle_lock {
+                app.push_undo_snapshot();
                 app.project.tracks[ti].locked = !app.project.tracks[ti].locked;
             }
             if let Some(ti) = toggle_collapse {

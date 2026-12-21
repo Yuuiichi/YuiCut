@@ -13,7 +13,7 @@ use yuicut_core::*;
 pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
     TopBottomPanel::bottom("yuicut_timeline_panel")
         .resizable(true)
-        .default_height(260.0)
+        .default_height(316.0)
         .min_height(180.0)
         .max_height(540.0)
         .frame(

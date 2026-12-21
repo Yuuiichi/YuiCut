@@ -307,16 +307,13 @@ pub(super) fn show_media_tab(
                         ui.spinner();
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!(
-                                "Cargando {} archivo(s)...",
-                                app.pending_imports
-                            ))
-                            .strong()
-                            .color(ACCENT_PURPLE_LIGHT),
+                            RichText::new(t.fmt_loading_files(app.pending_imports))
+                                .strong()
+                                .color(ACCENT_PURPLE_LIGHT),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Procesando metadatos y miniaturas en paralelo.")
+                            RichText::new(t.media_loading_sub)
                                 .size(11.5)
                                 .color(TEXT_MUTED),
                         );
@@ -356,7 +353,7 @@ pub(super) fn show_media_tab(
                     egui::Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Haz clic para importar videos, audio o imágenes");
+                .on_hover_text(t.media_empty_zone_tip);
             if click_resp.hovered() && !os_dragging_files {
                 ui.painter().rect_stroke(
                     frame_resp.response.rect,
@@ -555,10 +552,7 @@ pub(super) fn show_media_tab(
                                     // Bottom-left proxy badge for Video assets
                                     if asset.kind == MediaKind::Video {
                                         let is_generating = app.proxy_generating.contains(&asset.id);
-                                        let has_proxy = app
-                                            .proxy_paths
-                                            .get(&asset.id)
-                                            .is_some_and(|p| p.is_file());
+                                        let has_proxy = app.proxy_paths.contains_key(&asset.id);
                                         if is_generating || has_proxy {
                                             let (badge_text, badge_bg) = if is_generating {
                                                 (
@@ -756,10 +750,7 @@ pub(super) fn show_media_tab(
                             if !is_missing
                                 && asset.kind == MediaKind::Video
                                 && !app.proxy_generating.contains(&asset.id)
-                                && !app
-                                    .proxy_paths
-                                    .get(&asset.id)
-                                    .is_some_and(|p| p.is_file())
+                                && !app.proxy_paths.contains_key(&asset.id)
                                 && ui.button(t.media_generate_proxy).clicked()
                             {
                                 pending_proxy = Some(asset.id);

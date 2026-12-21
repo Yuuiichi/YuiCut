@@ -44,6 +44,8 @@ pub const EN: Strings = Strings {
     canvas_preset_9_16: "9:16 (1080x1920)",
     canvas_preset_1_1: "1:1 (1080x1080)",
     canvas_preset_tip: "Canvas aspect ratio preset",
+    ffmpeg_missing_banner: "FFmpeg / FFprobe not found. Place ffmpeg and ffprobe in the bin/ folder next to the executable or add them to your system PATH.",
+    ffmpeg_recheck_btn: "Re-check",
 
     // Unsaved & autosave modals
     confirm_new_title: "New project",
@@ -101,6 +103,8 @@ pub const EN: Strings = Strings {
     media_delete_one: "Remove from Media",
     media_in_timeline_tip: "In timeline · Double-click to append",
     media_default_tip: "Double-click or drag to timeline · Right-click to remove",
+    media_loading_sub: "Processing metadata and thumbnails in parallel.",
+    media_empty_zone_tip: "Click to import videos, audio or images",
 
     // Titles tab
     titles_header: "Text / Title Presets",
@@ -184,9 +188,17 @@ pub const EN: Strings = Strings {
     insp_transition_dip_to_black: "Dip to Black",
     insp_transition_duration: "Duration",
     insp_transition_tip: "Blend seamlessly from the previous clip on this track",
+    insp_swatch_white: "White",
+    insp_swatch_yellow: "Yellow",
+    insp_swatch_purple: "Purple",
+    insp_swatch_cyan: "Cyan",
+    insp_swatch_black: "Black",
 
     // Preview panel
     preview_empty_sub: "Import a video or add a title to the timeline",
+    preview_empty_title: "YuiCut · Preview",
+    preview_step_back_tip: "-1 frame",
+    preview_step_forward_tip: "+1 frame",
     preview_res_orig: "Preview Original",
     preview_res_480: "Preview 480p",
     preview_res_640: "Preview 640p",
@@ -211,6 +223,7 @@ pub const EN: Strings = Strings {
     // Timeline
     tl_split_btn: "Split (S)",
     tl_split_tip: "Split clip at playhead (S or Ctrl+B)",
+    tl_split_pill_tip: "Click: split at playhead (S) · Drag: scrub playhead and button",
     tl_delete_btn: "Delete",
     tl_delete_tip: "Delete selected clip (Del)",
     tl_text_btn: "Text",
@@ -272,7 +285,12 @@ pub const EN: Strings = Strings {
 
     // Export modal & errors
     export_title: "Export Video (MP4)",
+    export_title_hevc: "Export Video (MP4 · H.265)",
+    export_title_mp3: "Export Audio (MP3)",
+    export_title_wav: "Export Audio (WAV)",
     export_untitled_file: "(untitled).mp4",
+    export_untitled_file_mp3: "(untitled).mp3",
+    export_untitled_file_wav: "(untitled).wav",
     export_output_card: "Output file",
     export_video_title_label: "Video title",
     export_video_title_hint: "My video",
@@ -301,6 +319,7 @@ pub const EN: Strings = Strings {
     export_cancelled_msg: "Export cancelled. Temporary files were removed.",
     export_gpu_failed_title: "GPU acceleration export failed.",
     export_gpu_ask_cpu: "Do you want to export this video using CPU (H.264 - libx264)?",
+    export_gpu_ask_cpu_hevc: "Do you want to export this video using CPU (H.265 / HEVC - libx265)?",
     export_confirm_cpu: "Yes, export with CPU",
     export_error_title: "Export error",
     export_open_folder: "Open folder",
@@ -342,4 +361,8 @@ pub const EN: Strings = Strings {
     help_sc_save: "Save project",
     help_sc_prefs: "Open Preferences",
     help_sc_help: "Show Keyboard Shortcuts",
+    help_key_space: "Space",
+    help_key_left_right: "Left / Right",
+    help_key_home_end: "Home / End",
+    help_key_del: "Del",
 };

@@ -6,7 +6,7 @@ pub mod filtergraph;
 pub mod video_playback;
 
 pub use analysis::{extract_audio_waveform, filmstrip_timestamps};
-pub use audio_playback::AudioPlayer;
+pub use audio_playback::{linear_peak_to_vu, AudioPlayer};
 pub use backend::*;
 pub use ffmpeg_cli::{generate_video_proxy, FfmpegCliBackend};
 pub use filtergraph::{

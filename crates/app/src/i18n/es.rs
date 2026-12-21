@@ -44,6 +44,8 @@ pub const ES: Strings = Strings {
     canvas_preset_9_16: "9:16 (1080x1920)",
     canvas_preset_1_1: "1:1 (1080x1080)",
     canvas_preset_tip: "Formato de lienzo del proyecto",
+    ffmpeg_missing_banner: "No se encontró FFmpeg / FFprobe. Coloca ffmpeg y ffprobe en la carpeta bin/ junto al ejecutable o agrégalos al PATH del sistema.",
+    ffmpeg_recheck_btn: "Volver a comprobar",
 
     // Unsaved & autosave modals
     confirm_new_title: "Nuevo proyecto",
@@ -101,6 +103,8 @@ pub const ES: Strings = Strings {
     media_delete_one: "Eliminar de Medios",
     media_in_timeline_tip: "En la línea de tiempo · Doble clic para añadir al final",
     media_default_tip: "Doble clic o arrastra al timeline · Clic derecho para eliminar",
+    media_loading_sub: "Procesando metadatos y miniaturas en paralelo.",
+    media_empty_zone_tip: "Haz clic para importar videos, audio o imágenes",
 
     // Titles tab
     titles_header: "Plantillas de Texto / Títulos",
@@ -184,9 +188,17 @@ pub const ES: Strings = Strings {
     insp_transition_dip_to_black: "Fundido a negro",
     insp_transition_duration: "Duración",
     insp_transition_tip: "Mezcla suavemente desde el clip anterior en esta pista",
+    insp_swatch_white: "Blanco",
+    insp_swatch_yellow: "Amarillo",
+    insp_swatch_purple: "Morado",
+    insp_swatch_cyan: "Cian",
+    insp_swatch_black: "Negro",
 
     // Preview panel
     preview_empty_sub: "Importa un video o agrega un título al timeline",
+    preview_empty_title: "YuiCut · Vista previa",
+    preview_step_back_tip: "-1 fotograma",
+    preview_step_forward_tip: "+1 fotograma",
     preview_res_orig: "Preview Original",
     preview_res_480: "Preview 480p",
     preview_res_640: "Preview 640p",
@@ -211,6 +223,7 @@ pub const ES: Strings = Strings {
     // Timeline
     tl_split_btn: "Cortar (S)",
     tl_split_tip: "Divide el clip en la posición del cabezal (S o Ctrl+B)",
+    tl_split_pill_tip: "Clic: cortar en el cabezal (S) · Arrastrar: mover cabezal y botón",
     tl_delete_btn: "Borrar",
     tl_delete_tip: "Elimina el clip seleccionado (Supr)",
     tl_text_btn: "Texto",
@@ -272,7 +285,12 @@ pub const ES: Strings = Strings {
 
     // Export modal & errors
     export_title: "Exportar Video (MP4)",
+    export_title_hevc: "Exportar Video (MP4 · H.265)",
+    export_title_mp3: "Exportar Audio (MP3)",
+    export_title_wav: "Exportar Audio (WAV)",
     export_untitled_file: "(sin título).mp4",
+    export_untitled_file_mp3: "(sin título).mp3",
+    export_untitled_file_wav: "(sin título).wav",
     export_output_card: "Archivo de salida",
     export_video_title_label: "Título del video",
     export_video_title_hint: "Mi video",
@@ -301,6 +319,7 @@ pub const ES: Strings = Strings {
     export_cancelled_msg: "Exportación cancelada. Se eliminaron los archivos temporales.",
     export_gpu_failed_title: "No se pudo exportar con aceleración GPU.",
     export_gpu_ask_cpu: "¿Deseas exportar este video usando CPU (H.264 - libx264)?",
+    export_gpu_ask_cpu_hevc: "¿Deseas exportar este video usando CPU (H.265 / HEVC - libx265)?",
     export_confirm_cpu: "Sí, exportar con CPU",
     export_error_title: "Error al exportar",
     export_open_folder: "Abrir carpeta",
@@ -342,4 +361,8 @@ pub const ES: Strings = Strings {
     help_sc_save: "Guardar proyecto",
     help_sc_prefs: "Abrir Preferencias",
     help_sc_help: "Mostrar atajos de teclado",
+    help_key_space: "Espacio",
+    help_key_left_right: "Izq / Der",
+    help_key_home_end: "Inicio / Fin",
+    help_key_del: "Supr",
 };

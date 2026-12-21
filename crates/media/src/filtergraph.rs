@@ -275,15 +275,15 @@ fn escape_drawtext(input: &str) -> String {
         .replace('\\', "\\\\")
         .replace(':', "\\:")
         .replace('\'', "'\\\\\\''")
-        .replace('%', "\\%")
         .replace('\r', "")
-        .replace('\n', "\\n")
 }
 
 fn escape_font_path(path: &str) -> String {
     path.replace('\\', "/")
         .replace(':', "\\:")
-        .replace('\'', "\\'")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
+        .replace('\'', "'\\\\\\''")
 }
 
 /// Builds a chained FFmpeg `atempo` filter string for any speed in `0.25..=8.0`
@@ -332,7 +332,7 @@ fn append_audio_fx_filters(chain: &mut String, clip: &yuicut_core::Clip, is_expo
     }
     if clip.audio_normalize {
         if is_export {
-            chain.push_str(",loudnorm=I=-16:TP=-1.5:LRA=11");
+            chain.push_str(",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000");
         } else {
             chain.push_str(",dynaudnorm");
         }
@@ -414,7 +414,7 @@ fn append_audio_clip_chain(
             ",afade=t=out:st={fo_start:.4}:d={a_fo_s:.4}:curve=qsin"
         ));
     }
-    a_chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}[ac{idx}]"));
+    a_chain.push_str(&format!(",adelay={delay_ms}:all=1[ac{idx}]"));
     filter_parts.push(a_chain);
     audio_labels.push(format!("[ac{idx}]"));
 }
@@ -438,7 +438,7 @@ fn finalize_audio_mix(
         let n = audio_labels.len();
         filter_parts.push(format!(
             "{joined}amix=inputs={n}:duration=longest:dropout_transition=0:normalize=0,\
-             atrim=0:{total_dur_secs:.4}[aout]"
+             apad=whole_dur={total_dur_secs:.4},atrim=0:{total_dur_secs:.4}[aout]"
         ));
     }
     "[aout]"
@@ -466,7 +466,11 @@ fn append_video_and_text_filtergraph(
 
     // 1. Visual media clips (bottom-to-top: V1, then V2, etc.)
     for track in project.tracks.iter().rev() {
-        if track.hidden || track.kind != TrackKind::Video {
+        if track.kind != TrackKind::Video {
+            continue;
+        }
+        let collect_audio = include_video_audio && !track.muted;
+        if track.hidden && !collect_audio {
             continue;
         }
         let mut sorted_clips: Vec<&yuicut_core::Clip> = track.clips.iter().collect();
@@ -478,15 +482,17 @@ fn append_video_and_text_filtergraph(
             let Some(asset) = project.find_asset(asset_id) else {
                 continue;
             };
+            let needs_audio =
+                collect_audio && asset.has_audio && !clip.audio_detached && clip.volume > 0.001;
+            if track.hidden && !needs_audio {
+                continue;
+            }
 
             let start_s = us_to_secs(clip.timeline_start_us);
             let dur_s = us_to_secs(clip.duration_us);
-            let end_s = start_s + dur_s;
             let src_in_s = us_to_secs(clip.source_in_us);
             let speed = clip.effective_speed();
             let src_dur_s = dur_s * speed as f64;
-            let v_fi_s = us_to_secs(clip.effective_fade_in_us());
-            let v_fo_s = us_to_secs(clip.fade_out_us.min(clip.duration_us));
 
             if asset.kind == MediaKind::Image {
                 args.push("-loop".into());
@@ -507,94 +513,95 @@ fn append_video_and_text_filtergraph(
             let idx = *input_idx;
             *input_idx += 1;
 
-            // Video chain for this clip (transparent overlay with speed, crop, transform, flip & rotation)
-            let tr = clip.transform;
-            let scale_factor = tr.scale.clamp(0.1, 4.0) as f64;
-            let src_w = if asset.width > 0 {
-                asset.width as f64
-            } else {
-                w as f64
-            };
-            let src_h = if asset.height > 0 {
-                asset.height as f64
-            } else {
-                h as f64
-            };
-            let (cl, cr, ct, cb) = tr.clamped_crop();
-            let vis_w = (1.0 - cl - cr) as f64;
-            let vis_h = (1.0 - ct - cb) as f64;
-            let fit = (w as f64 / src_w).min(h as f64 / src_h);
-            let target_w = (((src_w * vis_w * fit * scale_factor).round() as u32) / 2 * 2).max(2);
-            let target_h = (((src_h * vis_h * fit * scale_factor).round() as u32) / 2 * 2).max(2);
+            if !track.hidden {
+                let end_s = start_s + dur_s;
+                let v_fi_s = us_to_secs(clip.effective_fade_in_us());
+                let v_fo_s = us_to_secs(clip.fade_out_us.min(clip.duration_us));
 
-            let speed_prefix = if asset.kind != MediaKind::Image && (speed - 1.0).abs() > 0.005 {
-                format!("setpts=(PTS-STARTPTS)/{speed:.4},")
-            } else {
-                String::new()
-            };
-            let crop_prefix = if tr.has_crop() {
-                format!(
-                    "crop='max(2,iw*{vis_w:.4})':'max(2,ih*{vis_h:.4})':iw*{cl:.4}:ih*{ct:.4},"
-                )
-            } else {
-                String::new()
-            };
-            let eq_part = build_color_eq_filter(&clip.color_adjust)
-                .map(|f| format!(",{f}"))
-                .unwrap_or_default();
-            let mut v_chain = format!(
-                "[{idx}:v]{speed_prefix}{crop_prefix}scale={target_w}:{target_h}:flags=lanczos,setsar=1,fps={fps:.3}{eq_part},format=rgba"
-            );
+                // Video chain for this clip (transparent overlay with speed, crop, transform, flip & rotation)
+                let tr = clip.transform;
+                let scale_factor = tr.scale.clamp(0.1, 4.0) as f64;
+                let src_w = if asset.width > 0 {
+                    asset.width as f64
+                } else {
+                    w as f64
+                };
+                let src_h = if asset.height > 0 {
+                    asset.height as f64
+                } else {
+                    h as f64
+                };
+                let (cl, cr, ct, cb) = tr.clamped_crop();
+                let vis_w = (1.0 - cl - cr) as f64;
+                let vis_h = (1.0 - ct - cb) as f64;
+                let fit = (w as f64 / src_w).min(h as f64 / src_h);
+                let target_w = (((src_w * vis_w * fit * scale_factor).round() as u32) / 2 * 2).max(2);
+                let target_h = (((src_h * vis_h * fit * scale_factor).round() as u32) / 2 * 2).max(2);
 
-            if tr.flip_h {
-                v_chain.push_str(",hflip");
-            }
-            if tr.flip_v {
-                v_chain.push_str(",vflip");
-            }
-            if tr.rotation_deg.abs() > 0.01 {
-                let rad = (tr.rotation_deg as f64).to_radians();
-                v_chain.push_str(&format!(
-                    ",rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})"
+                let speed_prefix = if asset.kind != MediaKind::Image && (speed - 1.0).abs() > 0.005 {
+                    format!("setpts=(PTS-STARTPTS)/{speed:.4},")
+                } else {
+                    String::new()
+                };
+                let crop_prefix = if tr.has_crop() {
+                    format!(
+                        "crop='max(2,iw*{vis_w:.4})':'max(2,ih*{vis_h:.4})':iw*{cl:.4}:ih*{ct:.4},"
+                    )
+                } else {
+                    String::new()
+                };
+                let eq_part = build_color_eq_filter(&clip.color_adjust)
+                    .map(|f| format!(",{f}"))
+                    .unwrap_or_default();
+                let mut v_chain = format!(
+                    "[{idx}:v]{speed_prefix}{crop_prefix}scale={target_w}:{target_h}:flags=lanczos,setsar=1,fps={fps:.3}{eq_part},format=rgba"
+                );
+
+                if tr.flip_h {
+                    v_chain.push_str(",hflip");
+                }
+                if tr.flip_v {
+                    v_chain.push_str(",vflip");
+                }
+                if tr.rotation_deg.abs() > 0.01 {
+                    let rad = (tr.rotation_deg as f64).to_radians();
+                    v_chain.push_str(&format!(
+                        ",rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})"
+                    ));
+                }
+
+                if v_fi_s > 0.001 {
+                    v_chain.push_str(&format!(",fade=t=in:st=0:d={v_fi_s:.4}:alpha=1"));
+                }
+                if v_fo_s > 0.001 {
+                    let fo_start = (dur_s - v_fo_s).max(0.0);
+                    v_chain.push_str(&format!(",fade=t=out:st={fo_start:.4}:d={v_fo_s:.4}:alpha=1"));
+                }
+                if v_fi_s > 0.001 || v_fo_s > 0.001 {
+                    // VEGAS Pro Smooth Cubic (3t^2 - 2t^3) on 8-bit alpha channel via LUT
+                    v_chain.push_str(",lut=a='clip(val*val*(765-2*val)/65025,0,255)'");
+                }
+                if clip.opacity < 0.999 {
+                    v_chain.push_str(&format!(
+                        ",colorchannelmixer=aa={:.3}",
+                        clip.opacity.clamp(0.0, 1.0)
+                    ));
+                }
+
+                v_chain.push_str(&format!(",setpts=PTS-STARTPTS+{start_s:.4}/TB[vc{idx}]"));
+                filter_parts.push(v_chain);
+
+                let px = tr.pos_x.clamp(-1.0, 1.0);
+                let py = tr.pos_y.clamp(-1.0, 1.0);
+                let next_v = format!("vmix{idx}");
+                filter_parts.push(format!(
+                    "[{current_v}][vc{idx}]overlay=x=(W-w)/2+({px:.4}*W):y=(H-h)/2+({py:.4}*H):eof_action=pass:shortest=0:enable='between(t,{start_s:.4},{end_s:.4})'[{next_v}]"
                 ));
+                current_v = next_v;
             }
-
-            if v_fi_s > 0.001 {
-                v_chain.push_str(&format!(",fade=t=in:st=0:d={v_fi_s:.4}:alpha=1"));
-            }
-            if v_fo_s > 0.001 {
-                let fo_start = (dur_s - v_fo_s).max(0.0);
-                v_chain.push_str(&format!(",fade=t=out:st={fo_start:.4}:d={v_fo_s:.4}:alpha=1"));
-            }
-            if v_fi_s > 0.001 || v_fo_s > 0.001 {
-                // VEGAS Pro Smooth Cubic (3t^2 - 2t^3) on 8-bit alpha channel via LUT
-                v_chain.push_str(",lut=a='clip(val*val*(765-2*val)/65025,0,255)'");
-            }
-            if clip.opacity < 0.999 {
-                v_chain.push_str(&format!(
-                    ",colorchannelmixer=aa={:.3}",
-                    clip.opacity.clamp(0.0, 1.0)
-                ));
-            }
-
-            v_chain.push_str(&format!(",setpts=PTS-STARTPTS+{start_s:.4}/TB[vc{idx}]"));
-            filter_parts.push(v_chain);
-
-            let px = tr.pos_x.clamp(-1.0, 1.0);
-            let py = tr.pos_y.clamp(-1.0, 1.0);
-            let next_v = format!("vmix{idx}");
-            filter_parts.push(format!(
-                "[{current_v}][vc{idx}]overlay=x=(W-w)/2+({px:.4}*W):y=(H-h)/2+({py:.4}*H):eof_action=pass:shortest=0:enable='between(t,{start_s:.4},{end_s:.4})'[{next_v}]"
-            ));
-            current_v = next_v;
 
             // Audio from video clip (if present, track not muted & not detached)
-            if include_video_audio
-                && asset.has_audio
-                && !track.muted
-                && !clip.audio_detached
-                && clip.volume > 0.001
-            {
+            if needs_audio {
                 append_audio_clip_chain(
                     idx,
                     track,
@@ -851,6 +858,8 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
     args.push(audio_map.into());
 
     // Video encoder settings
+    args.push("-fps_mode".into());
+    args.push("cfr".into());
     push_video_codec_args(
         &mut args,
         settings.codec,
@@ -879,7 +888,17 @@ pub fn build_snapshot_command_args(
     output_path: &Path,
 ) -> Vec<String> {
     let t = time_us.max(0);
-    let sliced = project.sliced_for_range(t, t + 100_000);
+    let mut sliced = project.sliced_for_range(t, t + 100_000);
+    for track in &mut sliced.tracks {
+        for clip in &mut track.clips {
+            if let Some((_, orig)) = project.find_clip(clip.id) {
+                clip.opacity = orig.effective_opacity_at(t);
+            }
+            clip.fade_in_us = 0;
+            clip.fade_out_us = 0;
+            clip.transition_in = None;
+        }
+    }
     let w = sliced.width.max(2);
     let h = sliced.height.max(2);
     let fps = if sliced.fps > 0.1 { sliced.fps } else { 30.0 };
@@ -1232,7 +1251,7 @@ pub fn build_audio_preview_command_args(project: &Project, start_us: TimeUs) -> 
             }
 
             if delay_ms > 0 {
-                chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+                chain.push_str(&format!(",adelay={delay_ms}:all=1"));
             }
 
             chain.push_str(&format!("[ac{idx}]"));
@@ -1303,7 +1322,8 @@ fn build_drawtext_filter(
     let scale_h = export_height as f32 / 1080.0;
     let scaled_font = ((style.font_size * scale_h).round() as u32).max(12);
     let font_hex = rgba_to_ffmpeg_hex(style.color);
-    let max_alpha = (base_opacity * (style.color[3] as f32 / 255.0)).clamp(0.0, 1.0);
+    let font_alpha = (style.color[3] as f32 / 255.0).clamp(0.0, 1.0);
+    let clip_alpha = base_opacity.clamp(0.0, 1.0);
 
     // VEGAS Pro Smooth Cubic (3t^2 - 2t^3) Fade-in & Fade-out alpha expression for FFmpeg drawtext
     let smoothstep = |p: String| {
@@ -1313,23 +1333,27 @@ fn build_drawtext_filter(
         let fo_start = (end_s - fo_s).max(start_s);
         let in_expr = smoothstep(format!("(t-{start_s:.4})/{fi_s:.4}"));
         let out_expr = smoothstep(format!("({end_s:.4}-t)/{fo_s:.4}"));
-        format!(
-            "{max_alpha:.3}*if(lt(t,{start_s:.4}+{fi_s:.4}),{in_expr},if(gt(t,{fo_start:.4}),{out_expr},1))"
-        )
+        if fi_s + fo_s > dur_s {
+            format!("{clip_alpha:.3}*min({in_expr},{out_expr})")
+        } else {
+            format!(
+                "{clip_alpha:.3}*if(lt(t,{start_s:.4}+{fi_s:.4}),{in_expr},if(gt(t,{fo_start:.4}),{out_expr},1))"
+            )
+        }
     } else if fi_s > 0.001 {
         let in_expr = smoothstep(format!("(t-{start_s:.4})/{fi_s:.4}"));
-        format!("{max_alpha:.3}*if(lt(t,{start_s:.4}+{fi_s:.4}),{in_expr},1)")
+        format!("{clip_alpha:.3}*if(lt(t,{start_s:.4}+{fi_s:.4}),{in_expr},1)")
     } else if fo_s > 0.001 {
         let fo_start = (end_s - fo_s).max(start_s);
         let out_expr = smoothstep(format!("({end_s:.4}-t)/{fo_s:.4}"));
-        format!("{max_alpha:.3}*if(gt(t,{fo_start:.4}),{out_expr},1)")
+        format!("{clip_alpha:.3}*if(gt(t,{fo_start:.4}),{out_expr},1)")
     } else {
-        format!("{max_alpha:.3}")
+        format!("{clip_alpha:.3}")
     };
 
     let mut filter = format!(
-        "drawtext=fontfile='{resolved_font}':text='{escaped}':fontsize={scaled_font}:\
-         fontcolor={font_hex}:alpha='{alpha_expr}':\
+        "drawtext=fontfile='{resolved_font}':text='{escaped}':expansion=none:fontsize={scaled_font}:\
+         fontcolor={font_hex}@{font_alpha:.3}:alpha='{alpha_expr}':\
          x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4}:\
          enable='between(t,{start_s:.4},{end_s:.4})'",
         style.pos_x.clamp(0.0, 1.0),
@@ -1339,7 +1363,7 @@ fn build_drawtext_filter(
     if style.outline_width > 0.05 {
         let bw = (style.outline_width * scale_h).max(1.0);
         let b_hex = rgba_to_ffmpeg_hex(style.outline_color);
-        let b_a = (style.outline_color[3] as f32 / 255.0) * max_alpha;
+        let b_a = (style.outline_color[3] as f32 / 255.0).clamp(0.0, 1.0);
         filter.push_str(&format!(":borderw={bw:.2}:bordercolor={b_hex}@{b_a:.3}"));
     }
 
@@ -1347,14 +1371,15 @@ fn build_drawtext_filter(
         let sx = (style.shadow_offset[0] * scale_h).round() as i32;
         let sy = (style.shadow_offset[1] * scale_h).round() as i32;
         let s_hex = rgba_to_ffmpeg_hex(style.shadow_color);
-        let s_a = (style.shadow_color[3] as f32 / 255.0) * max_alpha;
+        let s_a = (style.shadow_color[3] as f32 / 255.0).clamp(0.0, 1.0);
         filter.push_str(&format!(":shadowx={sx}:shadowy={sy}:shadowcolor={s_hex}@{s_a:.3}"));
     }
 
     if style.bg_enabled {
         let bg_hex = rgba_to_ffmpeg_hex(style.bg_color);
-        let bg_a = (style.bg_color[3] as f32 / 255.0) * max_alpha;
-        filter.push_str(&format!(":box=1:boxcolor={bg_hex}@{bg_a:.3}:boxborderw=14"));
+        let bg_a = (style.bg_color[3] as f32 / 255.0).clamp(0.0, 1.0);
+        let box_bw = ((14.0 * scale_h).round() as u32).max(2);
+        filter.push_str(&format!(":box=1:boxcolor={bg_hex}@{bg_a:.3}:boxborderw={box_bw}"));
     }
 
     filter
@@ -2046,5 +2071,283 @@ mod tests {
         assert!(snap_jpg.contains("-map [vout]"));
         assert!(snap_jpg.contains("-filter_complex"));
         assert!(snap_jpg.contains("-q:v 2"));
+    }
+
+    #[test]
+    fn test_filtergraph_fps_mode_cfr_and_fontfile_escaping() {
+        let mut project = Project::new_default("CfrAndEscapeTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(3.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        append_media_clip(&mut project, v1, a1_id).unwrap();
+
+        let h264 = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let h264_args = build_export_command_args(&project, &h264);
+        assert!(
+            h264_args.windows(2).any(|w| w[0] == "-fps_mode" && w[1] == "cfr"),
+            "Mp4H264 export should include -fps_mode cfr"
+        );
+
+        let mut hevc = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        hevc.format = ExportFormat::Mp4Hevc;
+        let hevc_args = build_export_command_args(&project, &hevc);
+        assert!(
+            hevc_args.windows(2).any(|w| w[0] == "-fps_mode" && w[1] == "cfr"),
+            "Mp4Hevc export should include -fps_mode cfr"
+        );
+
+        let mut mp3 = ExportSettings::from_project(&project, PathBuf::from("out.mp3"), false);
+        mp3.format = ExportFormat::AudioMp3;
+        let mp3_args = build_export_command_args(&project, &mp3);
+        assert!(
+            !mp3_args.iter().any(|a| a == "-fps_mode"),
+            "AudioMp3 export should omit -fps_mode"
+        );
+
+        let mut style = TextStyle::title_center("Escape");
+        style.font_path = Some(r"C:\My Fonts\Bob's,Bold;v2.ttf".into());
+        let filter = build_drawtext_filter(
+            &style,
+            0.0,
+            3.0,
+            0.0,
+            0.0,
+            1.0,
+            1080,
+            default_font_file(),
+        );
+        assert!(
+            filter.contains(r"fontfile='C\:/My Fonts/Bob'\\\''s\,Bold\;v2.ttf'"),
+            "unexpected fontfile escaping in: {filter}"
+        );
+    }
+
+    #[test]
+    fn test_filtergraph_drawtext_percent_newline_alpha_and_boxborderw() {
+        let mut style = TextStyle::title_center("100% Ready\r\nLine 2");
+        style.color = [255, 255, 255, 128]; // ~0.502 text alpha
+        style.outline_width = 3.0;
+        style.outline_color = [10, 20, 30, 255]; // independent of style.color[3]
+        style.shadow_enabled = true;
+        style.shadow_offset = [4.0, 2.0];
+        style.shadow_color = [0, 0, 0, 204]; // 0.800 independent of style.color[3]
+        style.bg_enabled = true;
+        style.bg_color = [0, 0, 0, 128]; // ~0.502 independent of style.color[3]
+
+        // base_opacity = 0.5, overlapping fades (fi + fo > dur)
+        let filter = build_drawtext_filter(
+            &style,
+            1.0,
+            2.0,
+            1.5,
+            1.5,
+            0.5,
+            2160,
+            default_font_file(),
+        );
+
+        assert!(filter.contains(":expansion=none:"), "missing expansion=none: {filter}");
+        assert!(filter.contains("text='100% Ready\nLine 2'"), "unexpected text escaping: {filter}");
+        assert!(!filter.contains(r"\%"), "must not escape percent with expansion=none: {filter}");
+        assert!(!filter.contains("\\n"), "must keep literal newline: {filter}");
+        assert!(!filter.contains('\r'), "must strip CR: {filter}");
+
+        // fontcolor carries style.color[3], alpha carries only clip_alpha * fade expr
+        assert!(filter.contains("fontcolor=0xFFFFFF@0.502:"), "unexpected fontcolor: {filter}");
+        assert!(filter.contains("alpha='0.500*min("), "expected overlapping min() fade expr: {filter}");
+        // outline/shadow/box carry only their own color alpha (no bleed from color[3] or double clip_alpha)
+        assert!(filter.contains(":bordercolor=0x0A141E@1.000"), "unexpected bordercolor: {filter}");
+        assert!(filter.contains(":shadowcolor=0x000000@0.800"), "unexpected shadowcolor: {filter}");
+        assert!(filter.contains(":boxcolor=0x000000@0.502:boxborderw=28"), "expected scaled boxborderw=28: {filter}");
+
+        // At 720p (scale_h = 720/1080 = 0.6667), boxborderw = round(14 * 0.6667) = 9
+        let filter_720 = build_drawtext_filter(
+            &style,
+            0.0,
+            3.0,
+            0.0,
+            0.0,
+            1.0,
+            720,
+            default_font_file(),
+        );
+        assert!(filter_720.contains(":boxborderw=9"), "expected scaled boxborderw=9: {filter_720}");
+    }
+
+    #[test]
+    fn test_filtergraph_snapshot_preserves_mid_fade_opacity() {
+        let mut project = Project::new_default("SnapshotFadeTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: false,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.fade_in_us = secs_to_us(2.0);
+            clip.fade_out_us = secs_to_us(2.0);
+        }
+        let t1 = project.first_track_index(TrackKind::Text).unwrap();
+        let txt_id = add_text_clip_to_track(
+            &mut project,
+            t1,
+            "MidFade",
+            TextStyle::title_center("Hello"),
+            0,
+            secs_to_us(4.0),
+        )
+        .unwrap();
+        {
+            let txt = project.find_clip_mut(txt_id).unwrap().1;
+            txt.fade_in_us = secs_to_us(2.0);
+        }
+
+        // At t = 1.0s (halfway through 2.0s fade-in), smoothstep(0.5) = 0.5
+        let snap_in =
+            build_snapshot_command_args(&project, secs_to_us(1.0), Path::new("snap_in.png"))
+                .join(" ");
+        assert!(
+            snap_in.contains("colorchannelmixer=aa=0.500"),
+            "expected baked video opacity 0.500 mid-fade-in: {snap_in}"
+        );
+        assert!(
+            snap_in.contains("alpha='0.500'"),
+            "expected baked text opacity 0.500 mid-fade-in: {snap_in}"
+        );
+        assert!(!snap_in.contains("fade=t=in"), "snapshot must zero fade_in_us: {snap_in}");
+        assert!(!snap_in.contains("fade=t=out"), "snapshot must zero fade_out_us: {snap_in}");
+
+        // At t = 3.0s (halfway through 2.0s fade-out), smoothstep(0.5) = 0.5
+        let snap_out =
+            build_snapshot_command_args(&project, secs_to_us(3.0), Path::new("snap_out.png"))
+                .join(" ");
+        assert!(
+            snap_out.contains("colorchannelmixer=aa=0.500"),
+            "expected baked video opacity 0.500 mid-fade-out: {snap_out}"
+        );
+        assert!(
+            snap_out.contains("alpha='1.000'"),
+            "expected full text opacity 1.000 after fade-in: {snap_out}"
+        );
+        assert!(!snap_out.contains("fade=t=out"), "snapshot must zero fade_out_us: {snap_out}");
+    }
+
+    #[test]
+    fn test_filtergraph_audio_loudnorm_resample_multichannel_and_hidden_video_audio() {
+        let mut project = Project::new_default("AudioFixesTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "hidden_video.mp4".into(),
+            path: PathBuf::from("hidden_video.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a2 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "bgm.wav".into(),
+            path: PathBuf::from("bgm.wav"),
+            kind: MediaKind::Audio,
+            duration_us: secs_to_us(2.0),
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_video: false,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        let a2_id = a2.id;
+        project.assets.push(a1);
+        project.assets.push(a2);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let vc1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(vc1).unwrap().1;
+            clip.audio_normalize = true;
+            clip.timeline_start_us = secs_to_us(1.0);
+        }
+        // Hide video track while leaving it unmuted: audio must still be exported!
+        project.tracks[v1].hidden = true;
+        project.tracks[v1].muted = false;
+
+        let au1 = project.first_track_index(TrackKind::Audio).unwrap();
+        let ac1 = append_media_clip(&mut project, au1, a2_id).unwrap();
+        project.find_clip_mut(ac1).unwrap().1.timeline_start_us = secs_to_us(0.5);
+
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let args = build_export_command_args(&project, &settings);
+        let fc_idx = args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("-filter_complex arg");
+        let fc = &args[fc_idx + 1];
+
+        // Hidden video track must NOT emit a video overlay chain, but MUST emit audio chain
+        assert!(!fc.contains("[0:v]"), "hidden track must skip video chain: {fc}");
+        assert!(fc.contains("[0:a]"), "hidden unmuted video track must keep embedded audio: {fc}");
+        assert!(
+            fc.contains("loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"),
+            "loudnorm must resample back to 48kHz: {fc}"
+        );
+        assert!(
+            fc.contains("adelay=1000:all=1"),
+            "adelay must delay all channels: {fc}"
+        );
+        assert!(
+            fc.contains("adelay=500:all=1"),
+            "adelay must delay all channels on audio tracks: {fc}"
+        );
+        assert!(
+            fc.contains("amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=5.0000,atrim=0:5.0000[aout]"),
+            "multi-clip mix must apad to total timeline duration: {fc}"
+        );
+
+        // If hidden video track is ALSO muted, its input should be skipped entirely
+        project.tracks[v1].muted = true;
+        let muted_args = build_export_command_args(&project, &settings).join(" ");
+        assert!(
+            !muted_args.contains("hidden_video.mp4"),
+            "hidden AND muted video track should skip input completely: {muted_args}"
+        );
+
+        // Audio preview also uses adelay=...:all=1
+        project.tracks[v1].muted = false;
+        let preview_args = build_audio_preview_command_args(&project, 0)
+            .expect("preview args")
+            .join(" ");
+        assert!(preview_args.contains("adelay=1000:all=1"), "preview adelay mismatch: {preview_args}");
     }
 }

@@ -108,15 +108,15 @@ impl VideoPlaybackStream {
             "error".into(),
             "-ss".into(),
             format!("{src_start_s:.4}"),
-            "-i".into(),
-            asset.path.to_string_lossy().into_owned(),
             "-t".into(),
             format!("{src_dur_s:.4}"),
+            "-i".into(),
+            asset.path.to_string_lossy().into_owned(),
             "-an".into(),
         ];
         let mut vf_parts = Vec::new();
         if (spd - 1.0).abs() > 0.01 {
-            vf_parts.push(format!("setpts=PTS/{spd:.4}"));
+            vf_parts.push(format!("setpts=(PTS-STARTPTS)/{spd:.4}"));
         }
         if !original_res {
             vf_parts.push(format!("scale={target_w}:{target_h}:flags=fast_bilinear"));

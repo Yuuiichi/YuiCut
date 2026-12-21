@@ -28,7 +28,11 @@ pub fn format_timecode(time_us: TimeUs, fps: f64) -> String {
     let hours = total_secs / 3600;
     let minutes = (total_secs % 3600) / 60;
     let seconds = total_secs % 60;
-    let safe_fps = if fps > 0.1 { fps } else { 30.0 };
+    let safe_fps = if fps.is_finite() && fps > 0.1 {
+        fps
+    } else {
+        30.0
+    };
     let frames = ((rem_us as f64 / US_PER_SEC as f64) * safe_fps).floor() as i64;
     format!("{hours:02}:{minutes:02}:{seconds:02}:{frames:02}")
 }
@@ -127,11 +131,18 @@ impl Default for ClipTransform {
 
 impl ClipTransform {
     pub fn clamped_crop(&self) -> (f32, f32, f32, f32) {
+        let clamp_edge = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 0.45)
+            } else {
+                0.0
+            }
+        };
         (
-            self.crop_left.clamp(0.0, 0.45),
-            self.crop_right.clamp(0.0, 0.45),
-            self.crop_top.clamp(0.0, 0.45),
-            self.crop_bottom.clamp(0.0, 0.45),
+            clamp_edge(self.crop_left),
+            clamp_edge(self.crop_right),
+            clamp_edge(self.crop_top),
+            clamp_edge(self.crop_bottom),
         )
     }
 
@@ -424,18 +435,24 @@ impl Clip {
     }
 
     pub fn source_time_at(&self, timeline_time_us: TimeUs) -> TimeUs {
-        let local = (timeline_time_us - self.timeline_start_us).clamp(0, self.duration_us);
+        let local = (timeline_time_us - self.timeline_start_us).clamp(0, self.duration_us.max(0));
         self.source_in_us + (local as f64 * self.effective_speed() as f64).round() as TimeUs
     }
 
     /// VEGAS Pro default video/text fade curve: Smooth Cubic (S-curve, `3t^2 - 2t^3`).
     pub fn vegas_video_fade_curve(t: f32) -> f32 {
+        if !t.is_finite() {
+            return 0.0;
+        }
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
     /// VEGAS Pro default audio fade curve: Fast Logarithmic / equal-power quarter-sine (`sin(pi/2 * t)`).
     pub fn vegas_audio_fade_curve(t: f32) -> f32 {
+        if !t.is_finite() {
+            return 0.0;
+        }
         let t = t.clamp(0.0, 1.0);
         (t * std::f32::consts::FRAC_PI_2).sin()
     }
@@ -454,7 +471,9 @@ impl Clip {
             }) => (duration_us / 2).max(0),
             None => 0,
         };
-        self.fade_in_us.max(trans_fi).clamp(0, self.duration_us)
+        self.fade_in_us
+            .max(trans_fi)
+            .clamp(0, self.duration_us.max(0))
     }
 
     /// Computes effective opacity (0.0..=1.0) at a given timeline timestamp,
@@ -463,8 +482,9 @@ impl Clip {
         if !self.contains_time(timeline_time_us) {
             return 0.0;
         }
+        let dur = self.duration_us.max(0);
         let local = timeline_time_us - self.timeline_start_us;
-        let remaining = self.duration_us - local;
+        let remaining = dur - local;
 
         let mut factor = 1.0_f32;
 
@@ -473,12 +493,17 @@ impl Clip {
             factor = factor.min(Self::vegas_video_fade_curve(local as f32 / fi as f32));
         }
 
-        let fo = self.fade_out_us.clamp(0, self.duration_us);
+        let fo = self.fade_out_us.clamp(0, dur);
         if fo > 0 && remaining < fo {
             factor = factor.min(Self::vegas_video_fade_curve(remaining as f32 / fo as f32));
         }
 
-        (self.opacity.clamp(0.0, 1.0) * factor).clamp(0.0, 1.0)
+        let base_opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (base_opacity * factor).clamp(0.0, 1.0)
     }
 
     pub fn is_text(&self) -> bool {

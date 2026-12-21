@@ -40,12 +40,19 @@ fn parse_srt_timestamp(s: &str) -> Option<TimeUs> {
         return None;
     }
 
-    Some(((h * 3600 + m * 60 + sec) * 1_000 + ms) * 1_000)
+    let total_secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)?;
+    total_secs
+        .checked_mul(1_000)?
+        .checked_add(ms)?
+        .checked_mul(1_000)
 }
 
 fn format_srt_timestamp(us: TimeUs) -> String {
     let clamped = us.max(0);
-    let total_ms = (clamped + 500) / 1_000;
+    let total_ms = clamped.saturating_add(500) / 1_000;
     let ms = total_ms % 1_000;
     let total_secs = total_ms / 1_000;
     let s = total_secs % 60;
@@ -108,8 +115,23 @@ pub fn format_srt(cues: &[SrtCue]) -> String {
     let mut index = 1usize;
 
     for cue in cues {
-        let trimmed_text = cue.text.trim();
-        if cue.end_us <= cue.start_us || trimmed_text.is_empty() {
+        if cue.end_us <= cue.start_us {
+            continue;
+        }
+        let start_ms = cue.start_us.max(0).saturating_add(500) / 1_000;
+        let end_ms = cue.end_us.max(0).saturating_add(500) / 1_000;
+        if end_ms <= start_ms {
+            continue;
+        }
+        let cleaned_text = cue
+            .text
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trimmed_text = cleaned_text.trim();
+        if trimmed_text.is_empty() {
             continue;
         }
         let start = format_srt_timestamp(cue.start_us);
@@ -182,5 +204,41 @@ Trailing cue\r\n";
 
         let reparsed = parse_srt(&formatted);
         assert_eq!(reparsed, cues);
+    }
+
+    #[test]
+    fn test_parse_srt_large_hours_no_overflow_and_format_blank_lines() {
+        // Huge hour value must return None instead of overflowing or panicking.
+        assert_eq!(parse_srt_timestamp("9999999999:00:00,000"), None);
+        assert_eq!(parse_srt_timestamp("9223372036854775807:00:00,000"), None);
+        assert!(parse_srt("1\n9999999999:00:00,000 --> 9999999999:00:01,000\nToo big\n").is_empty());
+
+        // Extreme timestamp formatting must saturate instead of overflowing.
+        let max_formatted = format_srt_timestamp(TimeUs::MAX);
+        assert!(!max_formatted.is_empty());
+
+        let cues = vec![
+            // Rounds to same millisecond (1ms -> 1ms) -> skipped.
+            SrtCue {
+                start_us: 1_000,
+                end_us: 1_400,
+                text: "Sub-ms cue".to_string(),
+            },
+            // Interior blank and whitespace-only lines must be stripped.
+            SrtCue {
+                start_us: 2_000_000,
+                end_us: 4_000_000,
+                text: "\nFirst line\n\n   \nSecond line\n\t\nThird line\n".to_string(),
+            },
+        ];
+
+        let formatted = format_srt(&cues);
+        assert_eq!(
+            formatted,
+            "1\n00:00:02,000 --> 00:00:04,000\nFirst line\nSecond line\nThird line\n\n"
+        );
+        let reparsed = parse_srt(&formatted);
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].text, "First line\nSecond line\nThird line");
     }
 }
