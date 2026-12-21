@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest a QoL improvement or new feature for YuiCut
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe your video editing workflow or use case.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Explain how you would like this to work in YuiCut while keeping it simple and lightweight.
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context or references (optional)
+      description: Screenshots, mockups, or examples from other editors.
+    validations:
+      required: false

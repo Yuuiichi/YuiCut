@@ -1,0 +1,1186 @@
+mod editing;
+mod export;
+mod media;
+mod persistence;
+mod playback;
+
+use crossbeam_channel::{Receiver, Sender};
+use egui::{Context, TextureHandle, TextureOptions};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use yuicut_core::*;
+use yuicut_media::{
+    detected_cpu_threads, extract_audio_waveform, filmstrip_timestamps, AudioPlayer,
+    DetectedGpuCodec, ExportCancelHandle, ExportCodec, ExportProgress, FfmpegCliBackend,
+    MediaBackend, RgbaFrame, VideoPlaybackStream, EXPORT_CANCELLED_ERR,
+};
+use yuicut_render::{rgba_frame_to_color_image, FrameCache, FrameKey, PreviewTexture};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftTab {
+    Media,
+    Titles,
+    Inspector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaDateSort {
+    None,
+    DateDesc,
+    DateAsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaTypeFilter {
+    All,
+    Video,
+    Audio,
+    Image,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeRequest {
+    pub key: FrameKey,
+    pub asset: MediaAsset,
+    pub time_us: TimeUs,
+    pub max_width: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeResult {
+    pub key: FrameKey,
+    pub frame: RgbaFrame,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImportJob {
+    ProbeAndThumb(PathBuf),
+    ThumbOnly(MediaAsset),
+}
+
+#[derive(Debug, Clone)]
+pub enum ImportEvent {
+    AssetProbed(MediaAsset),
+    ThumbnailReady {
+        asset_id: Uuid,
+        frame: RgbaFrame,
+    },
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaMarqueeState {
+    /// Anchor point in ScrollArea content coordinates (relative to scrolled content top-left).
+    pub start_content: egui::Pos2,
+    /// Selection that existed before starting the marquee (preserved when Ctrl/Shift is held).
+    pub base_selection: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AssetAnalysisEvent {
+    Waveform {
+        asset_id: Uuid,
+        peaks: Vec<f32>,
+    },
+    FilmstripFrame {
+        asset_id: Uuid,
+        time_us: TimeUs,
+        frame: RgbaFrame,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ExportState {
+    Idle,
+    Running {
+        progress: ExportProgress,
+    },
+    Done {
+        output_path: PathBuf,
+        file_size_bytes: Option<u64>,
+    },
+    Cancelled,
+    GpuUnavailableAskCpu {
+        reason: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportModalState {
+    pub open: bool,
+    pub video_title: String,
+    pub output_dir: String,
+    pub active_export_path: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub codec: ExportCodec,
+    pub user_selected_cpu: bool,
+    pub crf: u8,
+    pub discord_compress_20mb: bool,
+    pub export_range_only: bool,
+    pub state: ExportState,
+}
+
+impl ExportModalState {
+    pub fn resolved_output_path(&self) -> Option<PathBuf> {
+        let dir = self.output_dir.trim();
+        let title = self.video_title.trim();
+        if dir.is_empty() || title.is_empty() {
+            return None;
+        }
+        let sanitized: String = title
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+                _ => c,
+            })
+            .collect();
+        let clean = sanitized.trim().trim_end_matches('.');
+        if clean.is_empty() {
+            return None;
+        }
+        let file_name = if clean.to_lowercase().ends_with(".mp4") {
+            clean.to_string()
+        } else {
+            format!("{clean}.mp4")
+        };
+        Some(PathBuf::from(dir).join(file_name))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TimelineDrag {
+    None,
+    ScrubbingPlayhead {
+        was_playing: bool,
+    },
+    ScrubbingFromSplitPill {
+        was_playing: bool,
+        press_x: f32,
+        press_y: f32,
+        grab_offset_y: f32,
+        dragged: bool,
+        scrubbed_x: bool,
+    },
+    MoveClip {
+        clip_id: Uuid,
+        offset_us: TimeUs,
+        press_x: f32,
+        started: bool,
+        snapshot_pushed: bool,
+        group_origins: Vec<(Uuid, TimeUs)>,
+    },
+    TrimLeft {
+        clip_id: Uuid,
+        snapshot_pushed: bool,
+    },
+    TrimRight {
+        clip_id: Uuid,
+        snapshot_pushed: bool,
+    },
+    AdjustVolume {
+        clip_id: Uuid,
+        snapshot_pushed: bool,
+    },
+    AdjustFadeIn {
+        clip_id: Uuid,
+        start_x: f32,
+        start_fade_us: TimeUs,
+        snapshot_pushed: bool,
+    },
+    AdjustFadeOut {
+        clip_id: Uuid,
+        start_x: f32,
+        start_fade_us: TimeUs,
+        snapshot_pushed: bool,
+    },
+    ResizeTrack {
+        track_idx: usize,
+        start_y: f32,
+        start_height: f32,
+    },
+    ReorderTrack {
+        track_idx: usize,
+        press_y: f32,
+        started: bool,
+        insert_slot: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewTextDrag {
+    pub clip_id: Uuid,
+    pub grab_offset: egui::Vec2,
+    pub snapshot_pushed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewClipDrag {
+    pub clip_id: Uuid,
+    pub start_mouse: egui::Pos2,
+    pub start_pos_x: f32,
+    pub start_pos_y: f32,
+    pub snapshot_pushed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemFontEntry {
+    pub display_name: String,
+    pub path: PathBuf,
+}
+
+fn friendly_font_name(path: &std::path::Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Font")
+        .to_lowercase();
+    let known = match stem.as_str() {
+        "arial" => Some("Arial"),
+        "arialbd" => Some("Arial Bold"),
+        "ariali" => Some("Arial Italic"),
+        "arialbi" => Some("Arial Bold Italic"),
+        "ariblk" => Some("Arial Black"),
+        "calibri" => Some("Calibri"),
+        "calibrib" => Some("Calibri Bold"),
+        "comic" => Some("Comic Sans MS"),
+        "comicbd" => Some("Comic Sans MS Bold"),
+        "consola" => Some("Consolas"),
+        "cour" => Some("Courier New"),
+        "georgia" => Some("Georgia"),
+        "impact" => Some("Impact"),
+        "segoeuib" => Some("Segoe UI Bold"),
+        "segoeui" => Some("Segoe UI"),
+        "tahoma" => Some("Tahoma"),
+        "tahomabd" => Some("Tahoma Bold"),
+        "times" => Some("Times New Roman"),
+        "trebuc" => Some("Trebuchet MS"),
+        "verdana" => Some("Verdana"),
+        "verdanab" => Some("Verdana Bold"),
+        "dejavusans" => Some("DejaVu Sans"),
+        "dejavusans-bold" => Some("DejaVu Sans Bold"),
+        "dejavuserif" => Some("DejaVu Serif"),
+        "liberationsans-regular" => Some("Liberation Sans"),
+        "notosans-regular" => Some("Noto Sans"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+    let raw = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Font")
+        .replace(['_', '-'], " ");
+    raw
+}
+
+fn scan_font_dir(dir: &std::path::Path, depth: usize, out: &mut Vec<SystemFontEntry>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth > 1 {
+                scan_font_dir(&path, depth - 1, out);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("ttf") | Some("otf")) {
+            out.push(SystemFontEntry {
+                display_name: friendly_font_name(&path),
+                path,
+            });
+        }
+    }
+}
+
+pub fn scan_system_fonts() -> Vec<SystemFontEntry> {
+    let mut fonts = Vec::new();
+    #[cfg(windows)]
+    {
+        scan_font_dir(std::path::Path::new(r"C:\Windows\Fonts"), 1, &mut fonts);
+    }
+    #[cfg(not(windows))]
+    {
+        scan_font_dir(std::path::Path::new("/usr/share/fonts"), 3, &mut fonts);
+        scan_font_dir(std::path::Path::new("/usr/local/share/fonts"), 3, &mut fonts);
+    }
+    fonts.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+    });
+    fonts.dedup_by(|a, b| a.display_name.eq_ignore_ascii_case(&b.display_name));
+    fonts
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewTextEdit {
+    pub clip_id: Uuid,
+    pub snapshot_pushed: bool,
+    pub request_focus: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InspectorEditSession {
+    pub clip_id: Uuid,
+    pub field_key: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingConfirmAction {
+    NewProject,
+    OpenProject,
+    ExitApp,
+}
+
+pub const AUTOSAVE_INTERVAL_SECS: u64 = 60;
+
+pub fn default_autosave_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("autosave").join("yuicut_autosave.json")))
+}
+
+pub struct YuiCutApp {
+    pub project: Project,
+    pub project_path: Option<PathBuf>,
+    pub history: HistoryStack,
+    pub project_dirty: bool,
+    pub autosave_dirty: bool,
+    pub autosave_path: Option<PathBuf>,
+    pub last_autosave_at: Instant,
+    pub pending_autosave_recovery: bool,
+    pub pending_confirm: Option<PendingConfirmAction>,
+    pub allow_close_now: bool,
+    pub last_window_title: String,
+    pub inspector_edit_session: Option<InspectorEditSession>,
+    pub missing_asset_ids: HashSet<Uuid>,
+    pub selected_clip_id: Option<Uuid>,
+    pub selected_clip_ids: Vec<Uuid>,
+    pub clipboard_clips: Vec<(usize, Clip)>,
+    pub context_clip_id: Option<Uuid>,
+    pub left_tab: LeftTab,
+
+    // Playback & timeline viewport
+    pub playhead_us: TimeUs,
+    pub is_playing: bool,
+    pub playback_anchor: Option<(Instant, TimeUs)>,
+    pub zoom_px_per_sec: f32,
+    pub scroll_x_px: f32,
+    pub scroll_y_px: f32,
+    pub snap_enabled: bool,
+    pub auto_close_gaps: bool,
+    pub snap_guide_us: Option<TimeUs>,
+    pub preview_max_width: u32,
+    pub preview_volume: f32,
+    pub preview_muted: bool,
+    pub drag: TimelineDrag,
+    pub split_pill_y_offset: f32,
+    pub dragging_asset_id: Option<Uuid>,
+    pub preview_text_drag: Option<PreviewTextDrag>,
+    pub preview_clip_drag: Option<PreviewClipDrag>,
+    pub editing_preview_text: Option<PreviewTextEdit>,
+    pub available_fonts: Vec<SystemFontEntry>,
+    loaded_font_families: HashMap<String, String>,
+    font_defs: egui::FontDefinitions,
+
+    // Media backend & async decode
+    pub backend: Arc<FfmpegCliBackend>,
+    pub ffmpeg_ready: bool,
+    pub available_gpu_codecs: Vec<DetectedGpuCodec>,
+    pub cpu_threads: usize,
+    decode_tx: Sender<DecodeRequest>,
+    decode_rx: Receiver<DecodeResult>,
+    pending_keys: HashSet<FrameKey>,
+    import_job_tx: Sender<ImportJob>,
+    import_res_rx: Receiver<ImportEvent>,
+    pub pending_imports: usize,
+    asset_job_tx: Sender<MediaAsset>,
+    asset_meta_rx: Receiver<AssetAnalysisEvent>,
+    analyzed_asset_ids: HashSet<Uuid>,
+    pub frame_cache: FrameCache,
+    pub preview_textures: HashMap<Uuid, PreviewTexture>,
+    pub thumb_textures: HashMap<Uuid, TextureHandle>,
+    pub filmstrip_textures: HashMap<Uuid, Vec<(TimeUs, TextureHandle)>>,
+    pub audio_waveforms: HashMap<Uuid, Vec<f32>>,
+    pub retired_textures: Vec<(u8, TextureHandle)>,
+    pub audio_player: AudioPlayer,
+    pub video_streams: HashMap<Uuid, VideoPlaybackStream>,
+    egui_ctx: Context,
+
+    // Media Bin filter, selection & sort state
+    pub media_filter_open: bool,
+    pub media_date_sort: MediaDateSort,
+    pub media_type_filter: MediaTypeFilter,
+    pub media_search_query: String,
+    pub selected_media_ids: Vec<Uuid>,
+    pub media_last_selected_id: Option<Uuid>,
+    pub media_marquee: Option<MediaMarqueeState>,
+
+    // Startup window state
+    pub startup_maximize_frames: u8,
+
+    // Preferences & i18n
+    pub prefs: persistence::AppPreferences,
+    pub prefs_path: Option<PathBuf>,
+    pub preferences_modal_open: bool,
+
+    // Export modal
+    pub export_modal: ExportModalState,
+    export_rx: Option<Receiver<Result<ExportProgress, String>>>,
+    export_cancel: Option<ExportCancelHandle>,
+}
+
+impl YuiCutApp {
+    pub fn t(&self) -> &'static crate::i18n::Strings {
+        crate::i18n::strings(self.prefs.language)
+    }
+
+    pub fn codec_display_label(&self, codec: ExportCodec) -> String {
+        if let Some(found) = self.available_gpu_codecs.iter().find(|g| g.codec == codec) {
+            return found.display_label.clone();
+        }
+        codec.display_name().to_string()
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let prefs_path = persistence::default_prefs_path();
+        let prefs = prefs_path
+            .as_deref()
+            .map(persistence::AppPreferences::load_from)
+            .unwrap_or_default();
+        let mut app = Self::new_with_ctx(
+            cc.egui_ctx.clone(),
+            default_autosave_path(),
+            prefs,
+            prefs_path,
+            true,
+        );
+        if app.autosave_path.as_ref().is_some_and(|p| p.exists()) {
+            app.pending_autosave_recovery = true;
+        }
+        app
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(ctx: Context) -> Self {
+        Self::new_with_ctx(ctx, None, persistence::AppPreferences::default(), None, false)
+    }
+
+    fn new_with_ctx(
+        egui_ctx: Context,
+        autosave_path: Option<PathBuf>,
+        prefs: persistence::AppPreferences,
+        prefs_path: Option<PathBuf>,
+        scan_fonts: bool,
+    ) -> Self {
+        let backend = Arc::new(FfmpegCliBackend::discover());
+        let ffmpeg_ready = backend.is_available();
+        let available_gpu_codecs = backend.available_gpu_codecs();
+        let cpu_threads = detected_cpu_threads();
+        let available_fonts = if scan_fonts {
+            scan_system_fonts()
+        } else {
+            Vec::new()
+        };
+
+        let (req_tx, req_rx) = crossbeam_channel::unbounded::<DecodeRequest>();
+        let (res_tx, res_rx) = crossbeam_channel::unbounded::<DecodeResult>();
+
+        let worker_backend = Arc::clone(&backend);
+        let worker_ctx = egui_ctx.clone();
+        thread::spawn(move || {
+            while let Ok(first) = req_rx.recv() {
+                // Drain stale requests per asset (latest-wins per asset so multi-layer previews all decode)
+                let mut batch: HashMap<Uuid, DecodeRequest> = HashMap::new();
+                batch.insert(first.asset.id, first);
+                while let Ok(newer) = req_rx.try_recv() {
+                    batch.insert(newer.asset.id, newer);
+                }
+                for req in batch.into_values() {
+                    if let Ok(frame) =
+                        worker_backend.decode_frame(&req.asset, req.time_us, req.max_width)
+                    {
+                        let _ = res_tx.send(DecodeResult {
+                            key: req.key,
+                            frame,
+                        });
+                        worker_ctx.request_repaint();
+                    }
+                }
+            }
+        });
+
+        let (import_job_tx, import_job_rx) = crossbeam_channel::unbounded::<ImportJob>();
+        let (import_res_tx, import_res_rx) = crossbeam_channel::unbounded::<ImportEvent>();
+        let import_workers = cpu_threads.clamp(2, 6);
+        for _ in 0..import_workers {
+            let rx = import_job_rx.clone();
+            let tx = import_res_tx.clone();
+            let imp_backend = Arc::clone(&backend);
+            let imp_ctx = egui_ctx.clone();
+            thread::spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ImportJob::ProbeAndThumb(path) => match imp_backend.probe_asset(&path) {
+                            Ok(asset) => {
+                                let wants_thumb = asset.has_video || asset.kind == MediaKind::Image;
+                                let asset_for_thumb = if wants_thumb {
+                                    Some(asset.clone())
+                                } else {
+                                    None
+                                };
+                                let _ = tx.send(ImportEvent::AssetProbed(asset));
+                                imp_ctx.request_repaint();
+
+                                if let Some(a) = asset_for_thumb {
+                                    let thumb_time = (a.duration_us / 4).min(1_000_000);
+                                    if let Ok(frame) =
+                                        imp_backend.decode_frame(&a, thumb_time, 160)
+                                    {
+                                        let _ = tx.send(ImportEvent::ThumbnailReady {
+                                            asset_id: a.id,
+                                            frame,
+                                        });
+                                        imp_ctx.request_repaint();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("Error importando {}: {e}", path.display());
+                                let _ = tx.send(ImportEvent::Failed);
+                                imp_ctx.request_repaint();
+                            }
+                        },
+                        ImportJob::ThumbOnly(asset) => {
+                            if asset.has_video || asset.kind == MediaKind::Image {
+                                let thumb_time = (asset.duration_us / 4).min(1_000_000);
+                                if let Ok(frame) =
+                                    imp_backend.decode_frame(&asset, thumb_time, 160)
+                                {
+                                    let _ = tx.send(ImportEvent::ThumbnailReady {
+                                        asset_id: asset.id,
+                                        frame,
+                                    });
+                                    imp_ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let (asset_job_tx, asset_job_rx) = crossbeam_channel::unbounded::<MediaAsset>();
+        let (asset_meta_tx, asset_meta_rx) = crossbeam_channel::unbounded::<AssetAnalysisEvent>();
+        let analysis_workers = cpu_threads.clamp(2, 3);
+        for _ in 0..analysis_workers {
+            let rx = asset_job_rx.clone();
+            let tx = asset_meta_tx.clone();
+            let meta_backend = Arc::clone(&backend);
+            let meta_ctx = egui_ctx.clone();
+            thread::spawn(move || {
+                while let Ok(asset) = rx.recv() {
+                    if asset.has_audio {
+                        if let Ok(peaks) = extract_audio_waveform(&meta_backend.ffmpeg_path, &asset)
+                        {
+                            let _ = tx.send(AssetAnalysisEvent::Waveform {
+                                asset_id: asset.id,
+                                peaks,
+                            });
+                            meta_ctx.request_repaint();
+                        }
+                    }
+                    if asset.has_video || asset.kind == MediaKind::Image {
+                        for t in
+                            filmstrip_timestamps(asset.duration_us, asset.kind == MediaKind::Image)
+                        {
+                            if let Ok(frame) = meta_backend.decode_frame(&asset, t, 160) {
+                                let _ = tx.send(AssetAnalysisEvent::FilmstripFrame {
+                                    asset_id: asset.id,
+                                    time_us: t,
+                                    frame,
+                                });
+                                meta_ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let untitled = crate::i18n::strings(prefs.language).untitled_project;
+        let project = Project::new_default(untitled);
+        let default_codec = available_gpu_codecs
+            .first()
+            .map(|g| g.codec)
+            .unwrap_or(ExportCodec::H264Cpu);
+        let initial_preview_max_width = prefs.default_preview_max_width;
+
+        Self {
+            project,
+            project_path: None,
+            history: HistoryStack::new(100),
+            project_dirty: false,
+            autosave_dirty: false,
+            autosave_path,
+            last_autosave_at: Instant::now(),
+            pending_autosave_recovery: false,
+            pending_confirm: None,
+            allow_close_now: false,
+            last_window_title: String::new(),
+            inspector_edit_session: None,
+            missing_asset_ids: HashSet::new(),
+            selected_clip_id: None,
+            selected_clip_ids: Vec::new(),
+            clipboard_clips: Vec::new(),
+            context_clip_id: None,
+            left_tab: LeftTab::Media,
+            playhead_us: 0,
+            is_playing: false,
+            playback_anchor: None,
+            zoom_px_per_sec: 80.0,
+            scroll_x_px: 0.0,
+            scroll_y_px: 0.0,
+            snap_enabled: true,
+            auto_close_gaps: true,
+            snap_guide_us: None,
+            preview_max_width: initial_preview_max_width,
+            preview_volume: 1.0,
+            preview_muted: false,
+            drag: TimelineDrag::None,
+            split_pill_y_offset: 22.0,
+            dragging_asset_id: None,
+            preview_text_drag: None,
+            preview_clip_drag: None,
+            editing_preview_text: None,
+            available_fonts,
+            loaded_font_families: HashMap::new(),
+            font_defs: egui::FontDefinitions::default(),
+            backend,
+            ffmpeg_ready,
+            available_gpu_codecs,
+            cpu_threads,
+            decode_tx: req_tx,
+            decode_rx: res_rx,
+            pending_keys: HashSet::new(),
+            import_job_tx,
+            import_res_rx,
+            pending_imports: 0,
+            asset_job_tx,
+            asset_meta_rx,
+            analyzed_asset_ids: HashSet::new(),
+            frame_cache: FrameCache::new(128),
+            preview_textures: HashMap::new(),
+            thumb_textures: HashMap::new(),
+            filmstrip_textures: HashMap::new(),
+            audio_waveforms: HashMap::new(),
+            retired_textures: Vec::new(),
+            audio_player: AudioPlayer::new(),
+            video_streams: HashMap::new(),
+            egui_ctx,
+            media_filter_open: false,
+            media_date_sort: MediaDateSort::None,
+            media_type_filter: MediaTypeFilter::All,
+            media_search_query: String::new(),
+            selected_media_ids: Vec::new(),
+            media_last_selected_id: None,
+            media_marquee: None,
+            startup_maximize_frames: 2,
+            prefs,
+            prefs_path,
+            preferences_modal_open: false,
+            export_modal: ExportModalState {
+                open: false,
+                video_title: untitled.into(),
+                output_dir: String::new(),
+                active_export_path: None,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+                codec: default_codec,
+                user_selected_cpu: false,
+                crf: 20,
+                discord_compress_20mb: false,
+                export_range_only: false,
+                state: ExportState::Idle,
+            },
+            export_rx: None,
+            export_cancel: None,
+        }
+    }
+
+    pub fn font_family_for_path(
+        &mut self,
+        ctx: &Context,
+        font_path: Option<&str>,
+    ) -> egui::FontFamily {
+        let Some(path_str) = font_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return egui::FontFamily::Proportional;
+        };
+        if let Some(fam) = self.loaded_font_families.get(path_str) {
+            return egui::FontFamily::Name(fam.clone().into());
+        }
+        let Ok(bytes) = std::fs::read(path_str) else {
+            return egui::FontFamily::Proportional;
+        };
+        let fam_name = format!("user_font_{}", self.loaded_font_families.len());
+        self.font_defs.font_data.insert(
+            fam_name.clone(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        let mut chain = vec![fam_name.clone()];
+        if let Some(defaults) = self.font_defs.families.get(&egui::FontFamily::Proportional) {
+            chain.extend(defaults.iter().cloned());
+        }
+        self.font_defs
+            .families
+            .insert(egui::FontFamily::Name(fam_name.clone().into()), chain);
+        ctx.set_fonts(self.font_defs.clone());
+        self.loaded_font_families
+            .insert(path_str.to_string(), fam_name.clone());
+        egui::FontFamily::Name(fam_name.into())
+    }
+
+    pub fn poll_background_tasks(&mut self, ctx: &Context) {
+        if !self.retired_textures.is_empty() {
+            self.retired_textures.retain_mut(|(frames, _)| {
+                *frames = frames.saturating_sub(1);
+                *frames > 0
+            });
+            if !self.retired_textures.is_empty() {
+                ctx.request_repaint();
+            }
+        }
+
+        // 1. Poll decoded frames (insert into cache & clear pending keys)
+        while let Ok(res) = self.decode_rx.try_recv() {
+            self.pending_keys.remove(&res.key);
+            if self.project.find_asset(res.key.asset_id).is_none() {
+                continue;
+            }
+            let img = Arc::new(rgba_frame_to_color_image(&res.frame));
+            self.frame_cache.insert(res.key, Arc::clone(&img));
+        }
+
+        // 1a. Poll parallel background media imports & thumbnails
+        let mut imported_any = false;
+        while let Ok(ev) = self.import_res_rx.try_recv() {
+            match ev {
+                ImportEvent::AssetProbed(asset) => {
+                    self.pending_imports = self.pending_imports.saturating_sub(1);
+                    self.project.assets.push(asset);
+                    imported_any = true;
+                }
+                ImportEvent::ThumbnailReady { asset_id, frame } => {
+                    if self.project.find_asset(asset_id).is_none() {
+                        continue;
+                    }
+                    let img = rgba_frame_to_color_image(&frame);
+                    let tex = ctx.load_texture(
+                        format!("thumb_{asset_id}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.thumb_textures.insert(asset_id, tex);
+                }
+                ImportEvent::Failed => {
+                    self.pending_imports = self.pending_imports.saturating_sub(1);
+                }
+            }
+        }
+        if imported_any {
+            self.mark_dirty();
+            self.sync_project_specs_from_timeline();
+        }
+
+        // 1b. Poll background waveform & filmstrip frames
+        while let Ok(ev) = self.asset_meta_rx.try_recv() {
+            match ev {
+                AssetAnalysisEvent::Waveform { asset_id, peaks } => {
+                    if self.project.find_asset(asset_id).is_none() {
+                        continue;
+                    }
+                    self.audio_waveforms.insert(asset_id, peaks);
+                }
+                AssetAnalysisEvent::FilmstripFrame {
+                    asset_id,
+                    time_us,
+                    frame,
+                } => {
+                    if self.project.find_asset(asset_id).is_none() {
+                        continue;
+                    }
+                    let img = rgba_frame_to_color_image(&frame);
+                    let tex = ctx.load_texture(
+                        format!("filmstrip_{}_{}", asset_id, time_us),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    let list = self.filmstrip_textures.entry(asset_id).or_default();
+                    list.push((time_us, tex));
+                    list.sort_by_key(|(t, _)| *t);
+                }
+            }
+        }
+
+        // 2. Poll export progress
+        if let Some(rx) = &self.export_rx {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Ok(prog) => {
+                        if prog.fraction >= 1.0 {
+                            let out_path = self
+                                .export_modal
+                                .active_export_path
+                                .clone()
+                                .or_else(|| self.export_modal.resolved_output_path())
+                                .unwrap_or_else(|| PathBuf::from("export.mp4"));
+                            let file_size_bytes =
+                                std::fs::metadata(&out_path).ok().map(|m| m.len());
+                            self.export_modal.state = ExportState::Done {
+                                output_path: out_path,
+                                file_size_bytes,
+                            };
+                            export::play_export_complete_sound();
+                            finished = true;
+                        } else {
+                            self.export_modal.state = ExportState::Running { progress: prog };
+                        }
+                    }
+                    Err(err) => {
+                        if err.contains(EXPORT_CANCELLED_ERR)
+                            || self
+                                .export_cancel
+                                .as_ref()
+                                .is_some_and(|h| h.is_cancelled())
+                        {
+                            self.export_modal.state = ExportState::Cancelled;
+                        } else if let Some(reason) = err.strip_prefix("GPU_EXPORT_FAILED:") {
+                            self.export_modal.state = ExportState::GpuUnavailableAskCpu {
+                                reason: reason.trim().to_string(),
+                            };
+                        } else {
+                            self.export_modal.state = ExportState::Error(err);
+                        }
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.export_rx = None;
+                self.export_cancel = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        // 2b. Periodic portable autosave (every 60s when dirty)
+        self.tick_autosave();
+
+        // 3. Advance playhead if playing (monotonic anchor synced with audio & native-FPS video startup)
+        if self.is_playing {
+            let total = self.project.total_duration_us();
+            if total <= 0 {
+                self.stop_playback();
+            } else if self.audio_player.is_ready() && self.all_video_streams_ready() {
+                let now = Instant::now();
+                let (anchor_t, anchor_us) =
+                    *self.playback_anchor.get_or_insert((now, self.playhead_us));
+                self.playhead_us = anchor_us + now.duration_since(anchor_t).as_micros() as TimeUs;
+                if self.playhead_us >= total {
+                    self.playhead_us = total;
+                    self.stop_playback();
+                } else {
+                    let fps = self.active_media_fps();
+                    let wait_ms = ((500.0 / fps).round() as u64).clamp(4, 16);
+                    ctx.request_repaint_after(Duration::from_millis(wait_ms));
+                }
+            } else {
+                self.playback_anchor = None;
+                ctx.request_repaint_after(Duration::from_millis(4));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_inspector_undo_redo_grouping_and_discrete() {
+        let ctx = Context::default();
+        let mut app = YuiCutApp::new_for_test(ctx);
+        let t1 = app.project.first_track_index(TrackKind::Text).unwrap();
+        let clip_id = add_text_clip_to_track(
+            &mut app.project,
+            t1,
+            "Hola",
+            TextStyle::title_center("Hola"),
+            0,
+            secs_to_us(3.0),
+        )
+        .unwrap();
+        app.select_single_clip(clip_id);
+        assert!(!app.history.can_undo());
+
+        // Continuous drag of opacity across 3 frames -> ONE undo snapshot
+        for op in [0.8_f32, 0.5, 0.25] {
+            let mut edited = app.project.find_clip(clip_id).unwrap().1.clone();
+            edited.opacity = op;
+            app.commit_inspector_edit(clip_id, edited, false, Some("opacity"), false);
+        }
+        assert!(app.project_dirty);
+        assert!((app.project.find_clip(clip_id).unwrap().1.opacity - 0.25).abs() < 1e-4);
+
+        // End gesture
+        app.sync_inspector_edit_session(clip_id, None);
+
+        // Discrete preset edit -> separate snapshot
+        let mut edited = app.project.find_clip(clip_id).unwrap().1.clone();
+        edited.fade_in_us = secs_to_us(1.0);
+        app.commit_inspector_edit(clip_id, edited, true, None, false);
+
+        // Undo discrete -> opacity stays 0.25, fade_in reverts to 0
+        app.undo();
+        assert_eq!(app.project.find_clip(clip_id).unwrap().1.fade_in_us, 0);
+        assert!((app.project.find_clip(clip_id).unwrap().1.opacity - 0.25).abs() < 1e-4);
+
+        // Undo grouped continuous drag -> opacity reverts all the way to 1.0 in ONE step
+        app.undo();
+        assert!((app.project.find_clip(clip_id).unwrap().1.opacity - 1.0).abs() < 1e-4);
+        assert!(!app.history.can_undo());
+
+        // Redo grouped edit -> opacity back to 0.25
+        app.redo();
+        assert!((app.project.find_clip(clip_id).unwrap().1.opacity - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_dirty_state_and_portable_autosave_lifecycle() {
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/yuicut_test_autosave");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let autosave_file = tmp_dir.join("yuicut_autosave.json");
+
+        let ctx = Context::default();
+        let mut app = YuiCutApp::new_for_test(ctx.clone());
+        app.autosave_path = Some(autosave_file.clone());
+
+        assert!(!app.project_dirty);
+        assert!(!app.window_title().contains('*'));
+
+        app.add_text_preset("Prueba", TextStyle::title_center("Prueba"));
+        assert!(app.project_dirty);
+        assert!(app.autosave_dirty);
+        assert!(app.window_title().contains('*'));
+
+        assert!(app.write_autosave_now());
+        assert!(autosave_file.exists());
+        assert!(!app.autosave_dirty);
+
+        // Simulate restart recovering autosave
+        let mut restored = YuiCutApp::new_for_test(ctx);
+        restored.autosave_path = Some(autosave_file.clone());
+        restored.pending_autosave_recovery = true;
+        restored.restore_autosave();
+        assert!(!restored.pending_autosave_recovery);
+        assert!(restored.project_dirty);
+        assert_eq!(restored.project.tracks[0].clips.len(), 1);
+
+        // Clean save / exit removes autosave
+        restored.mark_clean();
+        restored.remove_autosave_file();
+        assert!(!autosave_file.exists());
+        assert!(!restored.project_dirty);
+        assert!(!restored.window_title().contains('*'));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_missing_media_detection_sibling_relink_and_export_block() {
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/yuicut_test_relink");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let old_dir = tmp_dir.join("old");
+        let new_dir = tmp_dir.join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+
+        let new_a = new_dir.join("clip_a.mp4");
+        let new_b = new_dir.join("clip_b.mp4");
+        std::fs::write(&new_a, b"fake_a").unwrap();
+        std::fs::write(&new_b, b"fake_b").unwrap();
+
+        let asset_a = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip_a.mp4".into(),
+            path: old_dir.join("clip_a.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(2.0),
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let asset_b = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip_b.mp4".into(),
+            path: old_dir.join("clip_b.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(2.0),
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let id_a = asset_a.id;
+        let id_b = asset_b.id;
+
+        let mut proj = Project::new_default("Relink_Test");
+        proj.assets.push(asset_a);
+        proj.assets.push(asset_b);
+        let v1 = proj.first_track_index(TrackKind::Video).unwrap();
+        append_media_clip(&mut proj, v1, id_a).unwrap();
+
+        let ctx = Context::default();
+        let mut app = YuiCutApp::new_for_test(ctx);
+        app.load_project_into_state(proj, None);
+
+        assert!(app.is_asset_missing(id_a));
+        assert!(app.is_asset_missing(id_b));
+        assert_eq!(app.missing_timeline_assets().len(), 1);
+
+        // Pre-export validation must block export before invoking FFmpeg
+        app.ffmpeg_ready = true;
+        app.export_modal.video_title = "test".into();
+        app.export_modal.output_dir = tmp_dir.to_string_lossy().into_owned();
+        app.start_export();
+        match &app.export_modal.state {
+            ExportState::Error(msg) => assert!(msg.to_lowercase().contains("missing")),
+            other => panic!("expected missing media export error, got {other:?}"),
+        }
+
+        // Relinking clip_a auto-resolves sibling clip_b in the same folder
+        let relinked = app.relink_missing_asset(id_a, new_a.clone());
+        assert_eq!(relinked, 2);
+        assert!(!app.is_asset_missing(id_a));
+        assert!(!app.is_asset_missing(id_b));
+        assert_eq!(app.project.find_asset(id_a).unwrap().path, new_a);
+        assert_eq!(app.project.find_asset(id_b).unwrap().path, new_b);
+        assert!(app.missing_timeline_assets().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_group_move_clamps_to_zero_and_respects_locked_tracks() {
+        let ctx = Context::default();
+        let mut app = YuiCutApp::new_for_test(ctx);
+        let t1 = app.project.first_track_index(TrackKind::Text).unwrap();
+        let c1 = add_text_clip_to_track(
+            &mut app.project,
+            t1,
+            "A",
+            TextStyle::title_center("A"),
+            secs_to_us(1.0),
+            secs_to_us(1.0),
+        )
+        .unwrap();
+        let c2 = add_text_clip_to_track(
+            &mut app.project,
+            t1,
+            "B",
+            TextStyle::title_center("B"),
+            secs_to_us(3.0),
+            secs_to_us(1.0),
+        )
+        .unwrap();
+        let v1 = app.project.first_track_index(TrackKind::Video).unwrap();
+        let a = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "locked.mp4".into(),
+            path: PathBuf::from("locked.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(2.0),
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_video: true,
+            has_audio: false,
+            modified_at_secs: None,
+        };
+        let aid = a.id;
+        app.project.assets.push(a);
+        let c3 = add_media_clip_to_track(&mut app.project, v1, aid, secs_to_us(2.0)).unwrap();
+        app.project.tracks[v1].locked = true;
+
+        let origins = vec![
+            (c1, secs_to_us(1.0)),
+            (c2, secs_to_us(3.0)),
+            (c3, secs_to_us(2.0)),
+        ];
+
+        // Moving left by -5s clamps to -1s (min unlocked origin) so relative spacing is preserved
+        app.move_clip_group(&origins, -secs_to_us(5.0));
+        assert_eq!(app.project.find_clip(c1).unwrap().1.timeline_start_us, 0);
+        assert_eq!(
+            app.project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(2.0)
+        );
+        // Locked track clip stays untouched
+        assert_eq!(
+            app.project.find_clip(c3).unwrap().1.timeline_start_us,
+            secs_to_us(2.0)
+        );
+    }
+
+    #[test]
+    fn test_app_preferences_defaults_and_serde_roundtrip() {
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/yuicut_test_prefs");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let prefs_file = tmp_dir.join("yuicut_prefs.json");
+
+        // Backward-compat: empty JSON falls back to English default
+        let from_empty: persistence::AppPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.language, crate::i18n::Language::En);
+        assert_eq!(from_empty.default_preview_max_width, 0);
+        assert_eq!(from_empty.autosave_interval_secs, AUTOSAVE_INTERVAL_SECS);
+
+        // Save and load roundtrip
+        let custom = persistence::AppPreferences {
+            language: crate::i18n::Language::Es,
+            default_preview_max_width: 640,
+            autosave_interval_secs: 120,
+        };
+        assert!(custom.save_to(&prefs_file));
+        let loaded = persistence::AppPreferences::load_from(&prefs_file);
+        assert_eq!(loaded, custom);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

@@ -1,0 +1,791 @@
+use crate::backend::{
+    ExportCancelHandle, ExportProgress, MediaBackend, RgbaFrame, EXPORT_CANCELLED_ERR,
+};
+use crate::filtergraph::{
+    build_compress_file_command_args, build_export_command_args, DetectedGpuCodec, ExportCodec,
+    ExportSettings,
+};
+use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use uuid::Uuid;
+use yuicut_core::{secs_to_us, MediaAsset, MediaKind, Project, TimeUs};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub(crate) fn hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[derive(Debug, Clone)]
+pub struct FfmpegCliBackend {
+    pub ffmpeg_path: PathBuf,
+    pub ffprobe_path: PathBuf,
+    available_gpu_codecs: Vec<DetectedGpuCodec>,
+}
+
+impl FfmpegCliBackend {
+    pub fn discover() -> Self {
+        let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+
+        let ffmpeg_path = find_binary(ffmpeg_name);
+        let ffprobe_path = find_binary(ffprobe_name);
+
+        let available_gpu_codecs = detect_available_gpu_codecs(&ffmpeg_path);
+        Self {
+            ffmpeg_path,
+            ffprobe_path,
+            available_gpu_codecs,
+        }
+    }
+
+    fn run_ffprobe(&self, path: &Path, fast_probe: bool) -> Result<FfprobeOutput> {
+        let mut cmd = hidden_command(&self.ffprobe_path);
+        cmd.args(["-v", "quiet", "-print_format", "json"]);
+        if fast_probe {
+            cmd.args(["-probesize", "1000000", "-analyzeduration", "1000000"]);
+        }
+        let output = cmd
+            .args(["-show_format", "-show_streams"])
+            .arg(path)
+            .output()
+            .with_context(|| format!("Failed to run ffprobe on {}", path.display()))?;
+
+        if !output.status.success() {
+            return Err(anyhow!("ffprobe failed for {}", path.display()));
+        }
+
+        serde_json::from_slice(&output.stdout).context("Failed to parse ffprobe JSON output")
+    }
+}
+
+fn find_binary(name: &str) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..7 {
+            let Some(dir) = cur else { break };
+            candidates.push(dir.join("bin").join(name));
+            candidates.push(dir.join(name));
+            cur = dir.parent();
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..5 {
+            let Some(dir) = cur else { break };
+            candidates.push(dir.join("bin").join(name));
+            cur = dir.parent();
+        }
+    }
+
+    for c in candidates {
+        if c.exists() {
+            return c;
+        }
+    }
+
+    PathBuf::from(name)
+}
+
+fn first_mft_friendly_name(stderr: &str) -> Option<&str> {
+    let marker = "MFT_FRIENDLY_NAME_Attribute='";
+    let start = stderr.find(marker)? + marker.len();
+    let rest = &stderr[start..];
+    let end = rest.find('\'')?;
+    Some(&rest[..end])
+}
+
+fn probe_gpu_codec(ffmpeg: &Path, codec: ExportCodec) -> Option<DetectedGpuCodec> {
+    let started = std::time::Instant::now();
+    let mut cmd = hidden_command(ffmpeg);
+    let use_verbose_mf = codec == ExportCodec::H264Mf;
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        if use_verbose_mf { "verbose" } else { "error" },
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x180:d=0.05:r=30",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        codec.pixel_format(),
+        "-c:v",
+        codec.ffmpeg_name(),
+    ]);
+    if codec == ExportCodec::H264Mf {
+        cmd.args(["-hw_encoding", "true", "-b:v", "2000k"]);
+    }
+    cmd.args(["-f", "null", "-"]).stdout(Stdio::null());
+
+    let (ok, mf_vendor_info) = if use_verbose_mf {
+        cmd.stderr(Stdio::piped());
+        match cmd.output() {
+            Ok(out) => {
+                let ok = out.status.success();
+                let info = if ok {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    first_mft_friendly_name(&stderr).map(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.contains("nvidia") {
+                            (true, "H.264 (GPU NVIDIA - Media Foundation HW)".to_string())
+                        } else if lower.contains("amd") || lower.contains("radeon") {
+                            (true, "H.264 (GPU AMD - Media Foundation HW)".to_string())
+                        } else if lower.contains("intel") {
+                            (false, "H.264 (GPU Intel - Media Foundation HW)".to_string())
+                        } else {
+                            (false, format!("H.264 ({name} - Media Foundation HW)"))
+                        }
+                    })
+                } else {
+                    None
+                };
+                (ok, info)
+            }
+            Err(_) => (false, None),
+        }
+    } else {
+        let ok = cmd
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        (ok, None)
+    };
+
+    if !ok {
+        return None;
+    }
+
+    let probe_ms = started.elapsed().as_millis().max(1) as u64;
+    let (is_dedicated, display_label) = match mf_vendor_info {
+        Some(info) => info,
+        None => (
+            matches!(
+                codec,
+                ExportCodec::H264Nvenc | ExportCodec::H264Amf | ExportCodec::H264VideoToolbox
+            ),
+            codec.display_name().to_string(),
+        ),
+    };
+
+    Some(DetectedGpuCodec {
+        codec,
+        display_label,
+        is_dedicated,
+        probe_ms,
+    })
+}
+
+fn detect_available_gpu_codecs(ffmpeg: &Path) -> Vec<DetectedGpuCodec> {
+    let mut detected: Vec<DetectedGpuCodec> = std::thread::scope(|s| {
+        let handles: Vec<_> = ExportCodec::platform_gpu_candidates()
+            .iter()
+            .copied()
+            .map(|codec| s.spawn(move || probe_gpu_codec(ffmpeg, codec)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    detected.sort_by_key(|g| g.rank_key());
+    detected
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    r_frame_rate: Option<String>,
+    avg_frame_rate: Option<String>,
+    duration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+fn parse_fps(raw: Option<&str>) -> Option<f64> {
+    let s = raw?;
+    if let Some((num, den)) = s.split_once('/') {
+        let n: f64 = num.parse().ok()?;
+        let d: f64 = den.parse().ok()?;
+        if d > 0.0 && n > 0.0 {
+            return Some(n / d);
+        }
+    }
+    s.parse::<f64>().ok().filter(|v| *v > 0.0)
+}
+
+impl MediaBackend for FfmpegCliBackend {
+    fn is_available(&self) -> bool {
+        hidden_command(&self.ffmpeg_path)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn supports_nvenc(&self) -> bool {
+        self.available_gpu_codecs
+            .iter()
+            .any(|g| g.codec == ExportCodec::H264Nvenc)
+    }
+
+    fn available_gpu_codecs(&self) -> Vec<DetectedGpuCodec> {
+        self.available_gpu_codecs.clone()
+    }
+
+    fn probe_asset(&self, path: &Path) -> Result<MediaAsset> {
+        let mut parsed = self.run_ffprobe(path, true)?;
+        let has_any_av = parsed.streams.iter().any(|s| {
+            matches!(s.codec_type.as_deref(), Some("video") | Some("audio"))
+        });
+        if !has_any_av {
+            // Rare container fallback: retry full probe without probesize/analyzeduration caps
+            if let Ok(full) = self.run_ffprobe(path, false) {
+                parsed = full;
+            }
+        }
+
+        let video_stream = parsed
+            .streams
+            .iter()
+            .find(|s| s.codec_type.as_deref() == Some("video"));
+        let audio_stream = parsed
+            .streams
+            .iter()
+            .find(|s| s.codec_type.as_deref() == Some("audio"));
+
+        let has_video = video_stream.is_some();
+        let has_audio = audio_stream.is_some();
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp");
+
+        let kind = if is_image {
+            MediaKind::Image
+        } else if has_video {
+            MediaKind::Video
+        } else {
+            MediaKind::Audio
+        };
+
+        let dur_secs = parsed
+            .format
+            .as_ref()
+            .and_then(|f| f.duration.as_deref())
+            .and_then(|d| d.parse::<f64>().ok())
+            .or_else(|| {
+                video_stream
+                    .and_then(|s| s.duration.as_deref())
+                    .and_then(|d| d.parse::<f64>().ok())
+            })
+            .unwrap_or(if is_image { 5.0 } else { 1.0 });
+
+        let width = video_stream.and_then(|s| s.width).unwrap_or(1920);
+        let height = video_stream.and_then(|s| s.height).unwrap_or(1080);
+        let fps = video_stream
+            .and_then(|s| {
+                parse_fps(s.avg_frame_rate.as_deref()).or_else(|| parse_fps(s.r_frame_rate.as_deref()))
+            })
+            .unwrap_or(30.0);
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("clip")
+            .to_string();
+
+        let modified_at_secs = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok().or_else(|| m.created().ok()))
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+
+        Ok(MediaAsset {
+            id: Uuid::new_v4(),
+            name,
+            path: path.to_path_buf(),
+            kind,
+            duration_us: secs_to_us(dur_secs.max(0.1)),
+            width,
+            height,
+            fps,
+            has_video,
+            has_audio,
+            modified_at_secs,
+        })
+    }
+
+    fn decode_frame(&self, asset: &MediaAsset, time_us: TimeUs, max_width: u32) -> Result<RgbaFrame> {
+        let src_w = asset.width.max(2);
+        let src_h = asset.height.max(2);
+        let original_res = max_width == 0 || max_width >= src_w;
+        let (target_w, target_h) = if original_res {
+            (src_w, src_h)
+        } else {
+            let tw = ((src_w.min(max_width.max(64))) / 2 * 2).max(2);
+            let aspect = src_h as f64 / src_w as f64;
+            let th = (((tw as f64 * aspect).round() as u32) / 2 * 2).max(2);
+            (tw, th)
+        };
+
+        let secs = (time_us.max(0) as f64 / 1_000_000.0).min(asset.duration_us as f64 / 1_000_000.0);
+
+        let mut cmd = hidden_command(&self.ffmpeg_path);
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if asset.kind != MediaKind::Image {
+            cmd.args(["-ss", &format!("{secs:.4}")]);
+        }
+        cmd.arg("-i").arg(&asset.path).args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-threads",
+            "2",
+            "-frames:v",
+            "1",
+        ]);
+        if !original_res {
+            cmd.args([
+                "-vf",
+                &format!("scale={target_w}:{target_h}:flags=fast_bilinear"),
+            ]);
+        }
+        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = cmd.output().context("Failed to execute ffmpeg frame decode")?;
+        let expected_len = (target_w * target_h * 4) as usize;
+        if output.stdout.len() < expected_len {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!(
+                "Decoded frame too small ({} < {}): {}",
+                output.stdout.len(),
+                expected_len,
+                err.trim()
+            ));
+        }
+
+        Ok(RgbaFrame {
+            width: target_w,
+            height: target_h,
+            data: output.stdout[..expected_len].to_vec(),
+        })
+    }
+
+    fn export_project(
+        &self,
+        project: &Project,
+        settings: &ExportSettings,
+        cancel: ExportCancelHandle,
+        on_progress: Box<dyn Fn(ExportProgress) + Send>,
+    ) -> Result<()> {
+        let total_us = project.total_duration_us().max(1);
+        let export_fps = settings.fps.max(1.0);
+
+        if cancel.is_cancelled() {
+            cleanup_export_artifacts(&settings.output_path, None);
+            return Err(anyhow!(EXPORT_CANCELLED_ERR));
+        }
+
+        on_progress(ExportProgress {
+            fraction: 0.0,
+            current_us: 0,
+            total_us,
+            status: "Starting FFmpeg export...".into(),
+        });
+
+        let chosen_codec = if settings.codec.is_gpu() {
+            let mut gpu_candidates = vec![settings.codec];
+            for g in &self.available_gpu_codecs {
+                if !gpu_candidates.contains(&g.codec) {
+                    gpu_candidates.push(g.codec);
+                }
+            }
+
+            let mut succeeded_codec = None;
+            let mut last_err = None;
+            for (idx, codec) in gpu_candidates.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    cleanup_export_artifacts(&settings.output_path, None);
+                    return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                }
+                if idx > 0 {
+                    on_progress(ExportProgress {
+                        fraction: 0.0,
+                        current_us: 0,
+                        total_us,
+                        status: format!("Trying fallback GPU ({})...", codec.display_name()),
+                    });
+                }
+                let mut attempt = settings.clone();
+                attempt.codec = codec;
+                attempt.target_size_mb = None;
+                let args = build_export_command_args(project, &attempt);
+                match run_ffmpeg_export_pass(
+                    &self.ffmpeg_path,
+                    &args,
+                    total_us,
+                    export_fps,
+                    0.0,
+                    0.99,
+                    "Rendering (GPU)...",
+                    &cancel,
+                    on_progress.as_ref(),
+                ) {
+                    Ok(()) => {
+                        succeeded_codec = Some(codec);
+                        break;
+                    }
+                    Err(e) => {
+                        if cancel.is_cancelled() || e.to_string().contains(EXPORT_CANCELLED_ERR) {
+                            cleanup_export_artifacts(&settings.output_path, None);
+                            return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            match succeeded_codec {
+                Some(codec) => codec,
+                None => {
+                    let reason = last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "No GPU encoder could start".into());
+                    return Err(anyhow!("GPU_EXPORT_FAILED: {reason}"));
+                }
+            }
+        } else {
+            let mut attempt = settings.clone();
+            attempt.target_size_mb = None;
+            let args = build_export_command_args(project, &attempt);
+            if let Err(e) = run_ffmpeg_export_pass(
+                &self.ffmpeg_path,
+                &args,
+                total_us,
+                export_fps,
+                0.0,
+                0.99,
+                "Rendering (CPU)...",
+                &cancel,
+                on_progress.as_ref(),
+            ) {
+                if cancel.is_cancelled() || e.to_string().contains(EXPORT_CANCELLED_ERR) {
+                    cleanup_export_artifacts(&settings.output_path, None);
+                    return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                }
+                return Err(e);
+            }
+            ExportCodec::H264Cpu
+        };
+
+        if cancel.is_cancelled() {
+            cleanup_export_artifacts(&settings.output_path, None);
+            return Err(anyhow!(EXPORT_CANCELLED_ERR));
+        }
+
+        if let Some(limit_mb) = settings.target_size_mb {
+            let limit_bytes = (limit_mb * 1_000_000.0).round() as u64;
+            let actual_bytes = std::fs::metadata(&settings.output_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if actual_bytes > limit_bytes {
+                let actual_mb = actual_bytes as f64 / 1_000_000.0;
+                let tmp_path = precompress_tmp_path(&settings.output_path);
+                let _ = std::fs::remove_file(&tmp_path);
+                std::fs::rename(&settings.output_path, &tmp_path)
+                    .context("Failed to stage temporary MP4 for Discord compression")?;
+
+                let status_prefix =
+                    format!("Exceeds {limit_mb:.0} MB ({actual_mb:.1} MB) — compressing...");
+                on_progress(ExportProgress {
+                    fraction: 0.0,
+                    current_us: 0,
+                    total_us,
+                    status: status_prefix.clone(),
+                });
+
+                if chosen_codec.is_gpu() {
+                    let mut gpu_candidates = vec![chosen_codec];
+                    for g in &self.available_gpu_codecs {
+                        if !gpu_candidates.contains(&g.codec) {
+                            gpu_candidates.push(g.codec);
+                        }
+                    }
+                    let mut compressed_ok = false;
+                    let mut last_err = None;
+                    for codec in gpu_candidates {
+                        if cancel.is_cancelled() {
+                            cleanup_export_artifacts(&settings.output_path, Some(&tmp_path));
+                            return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                        }
+                        let mut comp_settings = settings.clone();
+                        comp_settings.codec = codec;
+                        let compress_args = build_compress_file_command_args(
+                            &tmp_path,
+                            &comp_settings.output_path,
+                            yuicut_core::us_to_secs(total_us).max(0.1),
+                            &comp_settings,
+                            limit_mb,
+                        );
+                        match run_ffmpeg_export_pass(
+                            &self.ffmpeg_path,
+                            &compress_args,
+                            total_us,
+                            export_fps,
+                            0.0,
+                            0.99,
+                            &status_prefix,
+                            &cancel,
+                            on_progress.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                compressed_ok = true;
+                                break;
+                            }
+                            Err(e) => {
+                                if cancel.is_cancelled()
+                                    || e.to_string().contains(EXPORT_CANCELLED_ERR)
+                                {
+                                    cleanup_export_artifacts(
+                                        &settings.output_path,
+                                        Some(&tmp_path),
+                                    );
+                                    return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                                }
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    if !compressed_ok {
+                        let _ = std::fs::remove_file(&settings.output_path);
+                        let _ = std::fs::rename(&tmp_path, &settings.output_path);
+                        let reason = last_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "GPU compression failed".into());
+                        return Err(anyhow!("GPU_EXPORT_FAILED: {reason}"));
+                    }
+                } else {
+                    let mut comp_settings = settings.clone();
+                    comp_settings.codec = ExportCodec::H264Cpu;
+                    let compress_args = build_compress_file_command_args(
+                        &tmp_path,
+                        &comp_settings.output_path,
+                        yuicut_core::us_to_secs(total_us).max(0.1),
+                        &comp_settings,
+                        limit_mb,
+                    );
+                    let res = run_ffmpeg_export_pass(
+                        &self.ffmpeg_path,
+                        &compress_args,
+                        total_us,
+                        export_fps,
+                        0.0,
+                        0.99,
+                        &status_prefix,
+                        &cancel,
+                        on_progress.as_ref(),
+                    );
+                    if let Err(e) = res {
+                        if cancel.is_cancelled() || e.to_string().contains(EXPORT_CANCELLED_ERR) {
+                            cleanup_export_artifacts(&settings.output_path, Some(&tmp_path));
+                            return Err(anyhow!(EXPORT_CANCELLED_ERR));
+                        }
+                        let _ = std::fs::remove_file(&settings.output_path);
+                        let _ = std::fs::rename(&tmp_path, &settings.output_path);
+                        return Err(e);
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+
+        if cancel.is_cancelled() {
+            cleanup_export_artifacts(&settings.output_path, None);
+            return Err(anyhow!(EXPORT_CANCELLED_ERR));
+        }
+
+        Ok(())
+    }
+}
+
+fn precompress_tmp_path(output_path: &Path) -> PathBuf {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    parent.join(format!("{stem}.yui_precompress.tmp.mp4"))
+}
+
+fn cleanup_export_artifacts(output_path: &Path, tmp_path: Option<&Path>) {
+    let _ = std::fs::remove_file(output_path);
+    if let Some(tp) = tmp_path {
+        let _ = std::fs::remove_file(tp);
+    } else {
+        let inferred = precompress_tmp_path(output_path);
+        let _ = std::fs::remove_file(inferred);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ffmpeg_export_pass(
+    ffmpeg_path: &Path,
+    args: &[String],
+    total_us: TimeUs,
+    fps: f64,
+    frac_min: f32,
+    frac_max: f32,
+    status_prefix: &str,
+    cancel: &ExportCancelHandle,
+    on_progress: &dyn Fn(ExportProgress),
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(anyhow!(EXPORT_CANCELLED_ERR));
+    }
+
+    let mut child = hidden_command(ffmpeg_path)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn ffmpeg for export")?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    cancel.set_active_child(child);
+
+    let total_frames = (yuicut_core::us_to_secs(total_us) * fps.max(1.0)).max(1.0) as f32;
+    let mut max_raw_frac: f32 = 0.0;
+    let mut last_emitted_raw: f32 = -1.0;
+    let mut last_cur_us: TimeUs = 0;
+
+    if let Some(stdout) = stdout {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(cur_us) = val.trim().parse::<i64>() {
+                    if cur_us >= 0 {
+                        last_cur_us = cur_us.max(last_cur_us);
+                        let raw = (cur_us as f32 / total_us as f32).clamp(0.0, 1.0);
+                        if raw > max_raw_frac {
+                            max_raw_frac = raw;
+                        }
+                        if max_raw_frac - last_emitted_raw >= 0.002 {
+                            last_emitted_raw = max_raw_frac;
+                            let mapped =
+                                (frac_min + max_raw_frac * (frac_max - frac_min)).clamp(0.0, 0.99);
+                            on_progress(ExportProgress {
+                                fraction: mapped,
+                                current_us: last_cur_us,
+                                total_us,
+                                status: format!("{status_prefix} {:.0}%", mapped * 100.0),
+                            });
+                        }
+                    }
+                }
+            } else if let Some(val) = line.strip_prefix("frame=") {
+                if let Ok(frame_num) = val.trim().parse::<f32>() {
+                    if frame_num >= 0.0 {
+                        let raw = (frame_num / total_frames).clamp(0.0, 1.0);
+                        if raw > max_raw_frac {
+                            max_raw_frac = raw;
+                        }
+                        if max_raw_frac - last_emitted_raw >= 0.005 {
+                            last_emitted_raw = max_raw_frac;
+                            let est_us = (max_raw_frac as f64 * total_us as f64).round() as TimeUs;
+                            last_cur_us = last_cur_us.max(est_us);
+                            let mapped =
+                                (frac_min + max_raw_frac * (frac_max - frac_min)).clamp(0.0, 0.99);
+                            on_progress(ExportProgress {
+                                fraction: mapped,
+                                current_us: last_cur_us,
+                                total_us,
+                                status: format!("{status_prefix} {:.0}%", mapped * 100.0),
+                            });
+                        }
+                    }
+                }
+            } else if line.trim() == "progress=end" {
+                on_progress(ExportProgress {
+                    fraction: frac_max.clamp(0.0, 0.99),
+                    current_us: total_us,
+                    total_us,
+                    status: "Finalizing MP4 file...".into(),
+                });
+            }
+        }
+    }
+
+    let status = if let Some(mut child) = cancel.take_active_child() {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+        }
+        child.wait()?
+    } else {
+        return Err(anyhow!(EXPORT_CANCELLED_ERR));
+    };
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.is_cancelled() {
+        return Err(anyhow!(EXPORT_CANCELLED_ERR));
+    }
+
+    if !status.success() {
+        return Err(anyhow!("FFmpeg export failed: {}", stderr_text.trim()));
+    }
+
+    Ok(())
+}

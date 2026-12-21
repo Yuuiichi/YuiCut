@@ -1,0 +1,203 @@
+use egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use uuid::Uuid;
+use yuicut_media::RgbaFrame;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameKey {
+    pub asset_id: Uuid,
+    /// Quantized timestamp bucket (e.g., 100ms steps) for high cache hit rate during scrubbing.
+    pub bucket: i64,
+    pub max_width: u32,
+}
+
+impl FrameKey {
+    pub fn from_time_us(asset_id: Uuid, time_us: i64, max_width: u32) -> Self {
+        Self {
+            asset_id,
+            bucket: (time_us.max(0) / 16_667), // ~60 fps scrub/step granularity
+            max_width,
+        }
+    }
+}
+
+pub fn rgba_frame_to_color_image(frame: &RgbaFrame) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied(
+        [frame.width as usize, frame.height as usize],
+        &frame.data,
+    )
+}
+
+/// Memory-bounded LRU frame cache to keep RAM low while making timeline scrubbing instant.
+pub struct FrameCache {
+    entries: HashMap<FrameKey, Arc<ColorImage>>,
+    order: VecDeque<FrameKey>,
+    current_bytes: usize,
+    max_bytes: usize,
+}
+
+impl FrameCache {
+    pub fn new(max_mb: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            current_bytes: 0,
+            max_bytes: max_mb.max(16) * 1024 * 1024,
+        }
+    }
+
+    pub fn get(&mut self, key: &FrameKey) -> Option<Arc<ColorImage>> {
+        if let Some(img) = self.entries.get(key) {
+            let cloned = Arc::clone(img);
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(*key);
+            return Some(cloned);
+        }
+        None
+    }
+
+    pub fn insert(&mut self, key: FrameKey, image: Arc<ColorImage>) {
+        let bytes = image.pixels.len() * 4;
+        if let Some(old) = self.entries.remove(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old.pixels.len() * 4);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+
+        while self.current_bytes + bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.current_bytes = self.current_bytes.saturating_sub(removed.pixels.len() * 4);
+            }
+        }
+
+        self.current_bytes += bytes;
+        self.entries.insert(key, image);
+        self.order.push_back(key);
+    }
+
+    pub fn current_mb(&self) -> f32 {
+        self.current_bytes as f32 / (1024.0 * 1024.0)
+    }
+
+    pub fn remove_asset(&mut self, asset_id: Uuid) {
+        self.entries.retain(|k, img| {
+            if k.asset_id == asset_id {
+                self.current_bytes = self.current_bytes.saturating_sub(img.pixels.len() * 4);
+                false
+            } else {
+                true
+            }
+        });
+        self.order.retain(|k| k.asset_id != asset_id);
+    }
+}
+
+/// Manages a reusable GPU texture handle for a preview viewport layer.
+pub struct PreviewTexture {
+    handle: Option<TextureHandle>,
+    texture_name: String,
+    last_key: Option<FrameKey>,
+    has_frame: bool,
+}
+
+impl Default for PreviewTexture {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            texture_name: format!("yuicut_preview_{}", Uuid::new_v4()),
+            last_key: None,
+            has_frame: false,
+        }
+    }
+}
+
+impl PreviewTexture {
+    pub fn update(&mut self, ctx: &Context, key: FrameKey, image: Arc<ColorImage>) {
+        if self.last_key == Some(key) && self.handle.is_some() && self.has_frame {
+            return;
+        }
+        match &mut self.handle {
+            Some(tex) => tex.set(image, TextureOptions::LINEAR),
+            None => {
+                self.handle = Some(ctx.load_texture(
+                    &self.texture_name,
+                    image,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.last_key = Some(key);
+        self.has_frame = true;
+    }
+
+    pub fn update_streaming(&mut self, ctx: &Context, image: ColorImage) {
+        match &mut self.handle {
+            Some(tex) => tex.set(image, TextureOptions::LINEAR),
+            None => {
+                self.handle = Some(ctx.load_texture(
+                    &self.texture_name,
+                    image,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.last_key = None;
+        self.has_frame = true;
+    }
+
+    pub fn current_key(&self) -> Option<FrameKey> {
+        self.last_key
+    }
+
+    pub fn clear(&mut self) {
+        self.last_key = None;
+        self.has_frame = false;
+    }
+
+    pub fn take_handle(&mut self) -> Option<TextureHandle> {
+        self.last_key = None;
+        self.has_frame = false;
+        self.handle.take()
+    }
+
+    pub fn texture(&self) -> Option<&TextureHandle> {
+        if self.has_frame {
+            self.handle.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_frame_cache_remove_asset() {
+        let mut cache = FrameCache::new(16);
+        let a1 = Uuid::new_v4();
+        let a2 = Uuid::new_v4();
+
+        let img1 = Arc::new(ColorImage::new([10, 10], egui::Color32::RED));
+        let img2 = Arc::new(ColorImage::new([10, 10], egui::Color32::BLUE));
+        cache.insert(FrameKey::from_time_us(a1, 0, 0), Arc::clone(&img1));
+        cache.insert(FrameKey::from_time_us(a1, 50_000, 0), img1);
+        cache.insert(FrameKey::from_time_us(a2, 0, 0), img2);
+
+        let per_img_bytes = 10 * 10 * 4;
+        assert_eq!(cache.current_bytes, per_img_bytes * 3);
+
+        cache.remove_asset(a1);
+        assert_eq!(cache.current_bytes, per_img_bytes);
+        assert!(cache.get(&FrameKey::from_time_us(a1, 0, 0)).is_none());
+        assert!(cache.get(&FrameKey::from_time_us(a2, 0, 0)).is_some());
+    }
+}

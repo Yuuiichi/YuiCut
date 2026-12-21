@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a crash, bug, or unexpected behavior in YuiCut
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug description
+      description: Clearly describe what happened and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps needed to reproduce the issue.
+      placeholder: |
+        1. Import an MP4 video (1080p 60fps)
+        2. Split the clip with S
+        3. ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: YuiCut version
+      placeholder: "v0.1.0-beta.1"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system & GPU
+      placeholder: "Windows 11 x64 — NVIDIA RTX 3060"
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: Media file details / additional context (optional)
+      description: Codec, resolution, FPS, screenshots, or logs if available.
+    validations:
+      required: false

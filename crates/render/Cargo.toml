@@ -1,0 +1,12 @@
+[package]
+name = "yuicut-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+yuicut-core = { path = "../core" }
+yuicut-media = { path = "../media" }
+egui.workspace = true
+uuid.workspace = true

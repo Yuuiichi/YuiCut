@@ -1,0 +1,12 @@
+/target
+/dist
+/bin/*.exe
+/bin/*.zip
+/bin/_tmp
+*.yuicut.json.bak
+*.ocut.json.bak
+.DS_Store
+Thumbs.db
+autosave/
+yuicut_prefs.json
+yuicut_panic.log

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Support development on GitHub Sponsors
+    url: https://github.com/sponsors/Yuuiichi
+    about: Sponsor the ongoing development of YuiCut.
+  - name: Support on Ko-fi
+    url: https://ko-fi.com/yuuiichi
+    about: Buy me a coffee to support the project.

@@ -1,0 +1,82 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 ZIP
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p yuicut
+
+      - name: Download portable FFmpeg (GPL essentials)
+        shell: pwsh
+        run: |
+          $ffmpegZip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
+          $ffmpegExtract = "$env:RUNNER_TEMP\ffmpeg-extract"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+          $ffmpegRoot = Get-ChildItem -Path $ffmpegExtract -Directory | Select-Object -First 1
+
+          $stageDir = "dist\YuiCut"
+          New-Item -ItemType Directory -Force -Path "$stageDir\bin" | Out-Null
+
+          Copy-Item "target\release\YuiCut.exe" "$stageDir\YuiCut.exe"
+          Copy-Item "$($ffmpegRoot.FullName)\bin\ffmpeg.exe" "$stageDir\bin\ffmpeg.exe"
+          Copy-Item "$($ffmpegRoot.FullName)\bin\ffprobe.exe" "$stageDir\bin\ffprobe.exe"
+          if (Test-Path "$($ffmpegRoot.FullName)\LICENSE") {
+            Copy-Item "$($ffmpegRoot.FullName)\LICENSE" "$stageDir\bin\FFMPEG_LICENSE.txt"
+          }
+          Copy-Item "LICENSE" "$stageDir\LICENSE"
+          Copy-Item "README.md" "$stageDir\README.md"
+
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $zipName = "YuiCut-$tag-windows-x64.zip"
+          $zipPath = "dist\$zipName"
+
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Path "$zipPath.sha256" -Encoding Ascii
+
+          echo "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV
+          echo "SHA_PATH=$zipPath.sha256" >> $env:GITHUB_ENV
+
+      - name: Upload Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SHA_PATH }}
+
+      - name: Upload Workflow Artifact (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: YuiCut-windows-x64
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SHA_PATH }}
