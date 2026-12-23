@@ -156,35 +156,61 @@ impl FfmpegCliBackend {
     }
 }
 
-fn find_binary(name: &str) -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            let Some(dir) = cur else { break };
-            candidates.push(dir.join("bin").join(name));
-            candidates.push(dir.join(name));
-            cur = dir.parent();
+#[cfg(any(not(debug_assertions), test))]
+fn find_binary_in_exe_dir(exe_dir: Option<&Path>, name: &str) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        for candidate in [dir.join("bin").join(name), dir.join(name)] {
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur = Some(cwd.as_path());
-        for _ in 0..5 {
-            let Some(dir) = cur else { break };
-            candidates.push(dir.join("bin").join(name));
-            cur = dir.parent();
-        }
+    PathBuf::from(name)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn find_binary_dev_fallback(exe_dir: Option<&Path>, cwd: Option<&Path>, name: &str) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    let mut cur = exe_dir;
+    for _ in 0..7 {
+        let Some(dir) = cur else { break };
+        candidates.push(dir.join("bin").join(name));
+        candidates.push(dir.join(name));
+        cur = dir.parent();
+    }
+
+    let mut cur = cwd;
+    for _ in 0..5 {
+        let Some(dir) = cur else { break };
+        candidates.push(dir.join("bin").join(name));
+        cur = dir.parent();
     }
 
     for c in candidates {
-        if c.exists() {
+        if c.is_file() {
             return c;
         }
     }
 
     PathBuf::from(name)
+}
+
+fn find_binary(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        find_binary_in_exe_dir(exe_dir, name)
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    {
+        let cwd = std::env::current_dir().ok();
+        find_binary_dev_fallback(exe_dir, cwd.as_deref(), name)
+    }
 }
 
 fn first_mft_friendly_name(stderr: &str) -> Option<&str> {
@@ -1116,5 +1142,81 @@ mod tests {
         assert!(has_video);
         assert!(has_audio);
         assert_eq!(dur_secs, 12.5);
+    }
+
+    #[test]
+    fn test_find_binary_release_and_dev_resolution() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("test_find_binary_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create temp test root");
+        let _guard = TempDirGuard(root.clone());
+
+        let name = "fake_ffmpeg_test.exe";
+
+        // Both <exe_dir>/bin/<name> and <exe_dir>/<name> exist -> prefer bin/<name>.
+        let exe_dir_both = root.join("case_both");
+        let exe_bin_both = exe_dir_both.join("bin");
+        std::fs::create_dir_all(&exe_bin_both).expect("create bin dir");
+        let in_bin = exe_bin_both.join(name);
+        let next_to_exe = exe_dir_both.join(name);
+        std::fs::write(&in_bin, b"bin").expect("write bin candidate");
+        std::fs::write(&next_to_exe, b"root").expect("write exe dir candidate");
+        assert_eq!(find_binary_in_exe_dir(Some(&exe_dir_both), name), in_bin);
+
+        // Only <exe_dir>/<name> exists -> return <exe_dir>/<name>.
+        let exe_dir_only = root.join("case_only_exe_dir");
+        std::fs::create_dir_all(&exe_dir_only).expect("create exe_dir_only");
+        let only_next_to_exe = exe_dir_only.join(name);
+        std::fs::write(&only_next_to_exe, b"root").expect("write exe dir candidate");
+        assert_eq!(
+            find_binary_in_exe_dir(Some(&exe_dir_only), name),
+            only_next_to_exe
+        );
+
+        // Only <parent>/bin/<name> exists -> release helper does not climb; dev fallback does.
+        let parent_dir = root.join("case_parent");
+        let child_exe_dir = parent_dir.join("child");
+        let parent_bin_dir = parent_dir.join("bin");
+        std::fs::create_dir_all(&child_exe_dir).expect("create child_exe_dir");
+        std::fs::create_dir_all(&parent_bin_dir).expect("create parent_bin_dir");
+        let parent_bin_file = parent_bin_dir.join(name);
+        std::fs::write(&parent_bin_file, b"parent_bin").expect("write parent bin candidate");
+        assert_eq!(
+            find_binary_in_exe_dir(Some(&child_exe_dir), name),
+            PathBuf::from(name)
+        );
+        assert_eq!(
+            find_binary_dev_fallback(Some(&child_exe_dir), None, name),
+            parent_bin_file
+        );
+
+        // Only <cwd>/bin/<name> exists -> dev fallback climbs from cwd.
+        let empty_exe_dir = root.join("case_cwd/empty_exe");
+        let cwd_dir = root.join("case_cwd/workspace");
+        let cwd_bin_dir = cwd_dir.join("bin");
+        std::fs::create_dir_all(&empty_exe_dir).expect("create empty_exe_dir");
+        std::fs::create_dir_all(&cwd_bin_dir).expect("create cwd_bin_dir");
+        let cwd_bin_file = cwd_bin_dir.join(name);
+        std::fs::write(&cwd_bin_file, b"cwd_bin").expect("write cwd bin candidate");
+        assert_eq!(
+            find_binary_dev_fallback(Some(&empty_exe_dir), Some(&cwd_dir), name),
+            cwd_bin_file
+        );
+
+        // Absent everywhere -> fall back to bare binary name.
+        let absent_dir = root.join("case_absent");
+        std::fs::create_dir_all(&absent_dir).expect("create absent_dir");
+        assert_eq!(
+            find_binary_dev_fallback(Some(&absent_dir), Some(&absent_dir), name),
+            PathBuf::from(name)
+        );
     }
 }
