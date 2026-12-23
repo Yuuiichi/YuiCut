@@ -10,7 +10,7 @@
   <a href="https://ko-fi.com/yuuiichi"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Ko-fi" /></a>
 </p>
 
-> **Latest stable release:** [`v1.0.0`](https://github.com/Yuuiichi/YuiCut/releases/latest) — portable Windows x64.
+> **Latest stable release:** [`v1.0.1`](https://github.com/Yuuiichi/YuiCut/releases/latest) — portable Windows x64.
 
 A native **Rust** desktop video editor (`eframe`/`egui` + `wgpu` + FFmpeg) focused on speed, low resource usage, and a clean dark interface inspired by modern professional editors.
 
@@ -32,7 +32,7 @@ Future additions will focus on Quality-of-Life (QoL) improvements and standard v
 
 ## Download
 
-1. Go to the [latest release](https://github.com/Yuuiichi/YuiCut/releases/latest) and download `YuiCut-v1.0.0-windows-x64.zip`.
+1. Go to the [latest release](https://github.com/Yuuiichi/YuiCut/releases/latest) and download `YuiCut-v1.0.1-windows-x64.zip`.
 2. Extract it anywhere (no installer needed).
 3. Run `YuiCut.exe` — FFmpeg is already bundled in `bin/`.
 

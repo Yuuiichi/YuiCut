@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "yuicut"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "yuicut-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4161,7 +4161,7 @@ dependencies = [
 
 [[package]]
 name = "yuicut-media"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4174,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "yuicut-render"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
  "uuid",
