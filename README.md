@@ -5,6 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
   <a href="https://github.com/Yuuiichi/YuiCut/actions/workflows/ci.yml"><img src="https://github.com/Yuuiichi/YuiCut/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://rustyard.store/apps/yuicut/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" /></a>
   <a href="https://github.com/sponsors/Yuuiichi"><img src="https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?logo=githubsponsors" alt="GitHub Sponsors" /></a>
   <a href="https://ko-fi.com/yuuiichi"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Ko-fi" /></a>
 </p>
