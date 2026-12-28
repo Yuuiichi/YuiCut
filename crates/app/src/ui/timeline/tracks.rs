@@ -30,6 +30,7 @@ pub(super) fn draw_tracks_and_clips(
     let mut any_header_btn_hovered = false;
     let mut toggle_hide: Option<usize> = None;
     let mut toggle_mute: Option<usize> = None;
+    let mut toggle_solo: Option<usize> = None;
     let mut toggle_lock: Option<usize> = None;
     let mut toggle_collapse: Option<usize> = None;
     let mut add_text_on_track: Option<usize> = None;
@@ -241,9 +242,9 @@ pub(super) fn draw_tracks_and_clips(
                                 let collapse_sz = Vec2::splat(btn_side.min(20.0));
                                 let micro_sz = Vec2::splat(btn_side);
                                 let right_btn_count = if track.kind == TrackKind::Audio {
-                                    2
-                                } else {
                                     3
+                                } else {
+                                    4
                                 };
                                 let right_w = right_btn_count as f32 * btn_side
                                     + (right_btn_count - 1) as f32 * 4.0;
@@ -310,6 +311,59 @@ pub(super) fn draw_tracks_and_clips(
                                         toggle_lock = Some(ti);
                                     }
                                     lck_resp.context_menu(build_track_menu);
+
+                                    let solo_tip = if track.solo {
+                                        t.tl_unsolo_tip
+                                    } else {
+                                        t.tl_solo_tip
+                                    };
+                                    let (solo_rect, solo_raw) =
+                                        ui.allocate_exact_size(micro_sz, Sense::click());
+                                    if ui.is_rect_visible(solo_rect) {
+                                        let hovered = solo_raw.hovered();
+                                        let solo_fill = if track.solo {
+                                            ACCENT_PURPLE_SUBTLE
+                                        } else if hovered {
+                                            BG_ELEVATED
+                                        } else {
+                                            BG_CARD
+                                        };
+                                        let solo_border = if track.solo {
+                                            ACCENT_PURPLE
+                                        } else if hovered {
+                                            ACCENT_PURPLE_HOVER
+                                        } else {
+                                            BORDER_SUBTLE
+                                        };
+                                        let solo_fg = if track.solo || hovered {
+                                            Color32::WHITE
+                                        } else {
+                                            TEXT_PRIMARY
+                                        };
+                                        let p = ui.painter();
+                                        p.rect_filled(solo_rect, CornerRadius::same(5), solo_fill);
+                                        p.rect_stroke(
+                                            solo_rect,
+                                            CornerRadius::same(5),
+                                            Stroke::new(1.0_f32, solo_border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        p.text(
+                                            solo_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "S",
+                                            egui::FontId::proportional(11.5),
+                                            solo_fg,
+                                        );
+                                    }
+                                    let solo_resp = solo_raw
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(solo_tip);
+                                    any_header_btn_hovered |= solo_resp.hovered();
+                                    if solo_resp.clicked() {
+                                        toggle_solo = Some(ti);
+                                    }
+                                    solo_resp.context_menu(build_track_menu);
 
                                     if track.kind != TrackKind::Text {
                                         let spk_icon = if track.muted {
@@ -398,6 +452,11 @@ pub(super) fn draw_tracks_and_clips(
             if let Some(ti) = toggle_mute {
                 app.push_undo_snapshot();
                 app.project.tracks[ti].muted = !app.project.tracks[ti].muted;
+                app.restart_audio_from_playhead();
+            }
+            if let Some(ti) = toggle_solo {
+                app.push_undo_snapshot();
+                app.project.tracks[ti].solo = !app.project.tracks[ti].solo;
                 app.restart_audio_from_playhead();
             }
             if let Some(ti) = toggle_lock {

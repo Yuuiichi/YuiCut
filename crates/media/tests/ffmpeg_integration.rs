@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicI64;
+use std::sync::Arc;
 use yuicut_core::*;
 use yuicut_media::{
     build_audio_preview_command_args, extract_audio_waveform, ExportSettings, FfmpegCliBackend,
@@ -368,6 +370,7 @@ fn test_video_playback_stream_60fps() {
         max_width: 0,
         speed_milli: 1000,
         color_key: yuicut_core::ColorAdjust::default().cache_key(),
+        blur_key: (0, 0),
     };
     stream.start(
         &backend.ffmpeg_path,
@@ -378,6 +381,8 @@ fn test_video_playback_stream_60fps() {
         asset.duration_us,
         1.0,
         yuicut_core::ColorAdjust::default(),
+        (BlurKind::None, 0.0),
+        Arc::new(AtomicI64::new(0)),
         || {},
     );
     assert!(stream.active_fps() >= 59.0);

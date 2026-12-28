@@ -151,13 +151,12 @@ impl AudioPlayer {
     /// Stops playback immediately without blocking the UI thread.
     pub fn stop(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::SeqCst);
+            flag.store(true, Ordering::Relaxed);
         }
         if let Some(slot) = self.child_handle.take() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(mut child) = guard.take() {
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(child) = guard.as_mut() {
                     let _ = child.kill();
-                    let _ = child.wait();
                 }
             }
         }
@@ -166,8 +165,7 @@ impl AudioPlayer {
         self.peak_r_bits
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.ready_flag = None;
-        // Detach worker so UI never stalls waiting for OS audio teardown;
-        // Drop joins on exit.
+        // Detach worker so UI never stalls waiting for OS audio teardown or child reaping.
         let _ = self.worker.take();
     }
 
@@ -183,20 +181,7 @@ impl AudioPlayer {
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
-        if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(slot) = self.child_handle.take() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.stop();
     }
 }
 
@@ -277,6 +262,12 @@ fn run_audio_stream(
     const NUM_BUFFERS: usize = 4;
     let mut notified = false;
 
+    if stop.load(Ordering::Relaxed) {
+        ready.store(true, Ordering::Release);
+        on_ready();
+        return;
+    }
+
     let mut child = match hidden_command(ffmpeg)
         .args(args)
         .stdout(Stdio::piped())
@@ -301,6 +292,13 @@ fn run_audio_stream(
 
     if let Ok(mut guard) = child_slot.lock() {
         *guard = Some(child);
+    }
+
+    if stop.load(Ordering::Relaxed) {
+        ready.store(true, Ordering::Release);
+        on_ready();
+        cleanup_child(&child_slot);
+        return;
     }
 
     let wfx = WaveFormatEx {
@@ -507,6 +505,12 @@ fn run_audio_stream(
     use std::process::Command;
 
     let mut notified = false;
+    if stop.load(Ordering::Relaxed) {
+        ready.store(true, Ordering::Release);
+        on_ready();
+        return;
+    }
+
     let mut child = match hidden_command(ffmpeg)
         .args(args)
         .stdout(Stdio::piped())
@@ -531,6 +535,13 @@ fn run_audio_stream(
 
     if let Ok(mut guard) = child_slot.lock() {
         *guard = Some(child);
+    }
+
+    if stop.load(Ordering::Relaxed) {
+        ready.store(true, Ordering::Release);
+        on_ready();
+        cleanup_child(&child_slot);
+        return;
     }
 
     let mut sink = Command::new("paplay")

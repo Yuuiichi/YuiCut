@@ -99,7 +99,7 @@ pub(super) fn show_media_tab(
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t.filter_sort_label).size(11.5).color(TEXT_MUTED));
                     let sort_opts = [
                         (MediaDateSort::None, t.filter_sort_none, None, t.filter_sort_none),
@@ -152,17 +152,20 @@ pub(super) fn show_media_tab(
                     }
                 });
 
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.media_search_query)
-                            .desired_width(if filter_active { 175.0 } else { ui.available_width() })
-                            .hint_text(t.filter_search_hint),
-                    );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if filter_active && ui.small_button(t.clear_filters).clicked() {
                         app.media_date_sort = MediaDateSort::None;
                         app.media_type_filter = MediaTypeFilter::All;
                         app.media_search_query.clear();
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let search_w = ui.available_width().max(80.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.media_search_query)
+                                .desired_width(search_w)
+                                .hint_text(t.filter_search_hint),
+                        );
+                    });
                 });
             });
     }
@@ -803,6 +806,7 @@ pub(super) fn show_media_tab(
                         base_selection,
                     });
                     app.selected_clip_id = None;
+                    app.selected_clip_ids.clear();
                 }
             }
         }
@@ -874,6 +878,7 @@ pub(super) fn show_media_tab(
                 );
                 if !app.selected_media_ids.is_empty() {
                     app.selected_clip_id = None;
+                    app.selected_clip_ids.clear();
                 }
             }
         }

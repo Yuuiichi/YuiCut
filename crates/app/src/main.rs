@@ -26,7 +26,9 @@ impl eframe::App for YuiCutApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if !self.allow_close_now && (self.project_dirty || self.is_export_running()) {
+            if !self.allow_close_now
+                && (self.project_dirty || self.is_export_running() || self.is_whisper_running())
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.pending_confirm = Some(crate::state::PendingConfirmAction::ExitApp);
             } else if !self.pending_autosave_recovery {
@@ -58,21 +60,62 @@ impl eframe::App for YuiCutApp {
         ui::top_bar::show_unsaved_confirm_modal(self, ctx);
         ui::top_bar::show_autosave_recovery_modal(self, ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_whisper_subtitles();
+        self.cancel_export();
+    }
 }
 
 impl YuiCutApp {
     fn handle_shortcuts_and_drops(&mut self, ctx: &Context) {
+        let modal_open = self.export_modal.open
+            || self.preferences_modal_open
+            || self.help_modal_open
+            || self.pending_confirm.is_some()
+            || self.pending_autosave_recovery;
+
         // Handle drag-and-drop from Windows Explorer / Linux file manager
-        let dropped: Vec<_> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.left_tab = crate::state::LeftTab::Media;
-            self.import_paths(ctx, dropped);
+        if !modal_open {
+            let dropped: Vec<_> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            if !dropped.is_empty() {
+                let supported: Vec<_> = dropped
+                    .into_iter()
+                    .filter(|p| YuiCutApp::is_supported_media_path(p))
+                    .collect();
+                if !supported.is_empty() {
+                    let pointer_pos =
+                        ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+                    if let (Some(pos), Some(rect)) = (pointer_pos, self.timeline_tracks_rect) {
+                        if rect.contains(pos) {
+                            let px_per_us = (self.zoom_px_per_sec / 1_000_000.0).max(1e-6);
+                            let time_us =
+                                (((pos.x - rect.left() + self.scroll_x_px) / px_per_us).round()
+                                    as yuicut_core::TimeUs)
+                                    .max(0);
+                            let track_idx = ui::timeline::y_to_track_index(
+                                &self.project.tracks,
+                                pos.y,
+                                self.timeline_base_y,
+                            )
+                            .unwrap_or(0);
+                            self.import_paths_to_timeline(ctx, supported, track_idx, time_us);
+                        } else {
+                            self.left_tab = crate::state::LeftTab::Media;
+                            self.import_paths(ctx, supported);
+                        }
+                    } else {
+                        self.left_tab = crate::state::LeftTab::Media;
+                        self.import_paths(ctx, supported);
+                    }
+                }
+            }
         }
 
         // Handle Help modal toggle (F1) and Escape close before the help_modal_open guard
@@ -112,11 +155,16 @@ impl YuiCutApp {
             j_key,
             k_key,
             l_key,
+            q_key,
+            w_key,
             split,
+            ripple_del,
             del,
             undo,
             redo,
             save,
+            copy_attrs,
+            paste_attrs,
             copy,
             paste,
             dup,
@@ -128,27 +176,46 @@ impl YuiCutApp {
             home_key,
             end_key,
             zoom_fit_key,
+            up_key,
+            down_key,
             left,
             right,
+            shift_held,
         ) = ctx.input(|i| {
             let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
-            let copy_ev = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            let paste_ev = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+            let no_mods = no_ctrl_alt && !i.modifiers.shift;
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let copy_ev = !shift && i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let paste_ev = !shift && i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+            let copy_attrs = ctrl && shift && !i.modifiers.alt && i.key_pressed(Key::C);
+            let paste_attrs = ctrl && shift && !i.modifiers.alt && i.key_pressed(Key::V);
+            let ripple_del = no_ctrl_alt && shift && i.key_pressed(Key::Delete);
+            let plain_del = !shift && i.key_pressed(Key::Delete);
             (
                 i.key_pressed(Key::Space),
                 no_ctrl_alt && i.key_pressed(Key::J),
                 no_ctrl_alt && i.key_pressed(Key::K),
                 no_ctrl_alt && i.key_pressed(Key::L),
+                no_mods && i.key_pressed(Key::Q),
+                no_mods && i.key_pressed(Key::W),
                 (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::B))
                     || (i.modifiers.is_none() && i.key_pressed(Key::S)),
-                i.key_pressed(Key::Delete),
+                ripple_del,
+                plain_del,
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Z),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Y),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::S),
-                copy_ev
-                    || (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::C)),
-                paste_ev
-                    || (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::V)),
+                copy_attrs,
+                paste_attrs,
+                !copy_attrs
+                    && (copy_ev
+                        || (i.modifiers.matches_logically(Modifiers::CTRL)
+                            && i.key_pressed(Key::C))),
+                !paste_attrs
+                    && (paste_ev
+                        || (i.modifiers.matches_logically(Modifiers::CTRL)
+                            && i.key_pressed(Key::V))),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::D),
                 i.modifiers.is_none() && i.key_pressed(Key::I),
                 i.modifiers.is_none() && i.key_pressed(Key::O),
@@ -158,8 +225,11 @@ impl YuiCutApp {
                 i.modifiers.is_none() && i.key_pressed(Key::Home),
                 i.modifiers.is_none() && i.key_pressed(Key::End),
                 i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Num0),
+                no_mods && i.key_pressed(Key::ArrowUp),
+                no_mods && i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::ArrowLeft),
                 i.key_pressed(Key::ArrowRight),
+                shift,
             )
         });
 
@@ -180,6 +250,12 @@ impl YuiCutApp {
         if zoom_fit_key {
             self.fit_timeline_to_project();
         }
+        if up_key {
+            self.jump_to_adjacent_edit_point(false);
+        }
+        if down_key {
+            self.jump_to_adjacent_edit_point(true);
+        }
 
         if space {
             self.toggle_playback();
@@ -194,16 +270,29 @@ impl YuiCutApp {
         if l_key && !self.is_playing {
             self.start_playback();
         }
+        if q_key {
+            self.trim_start_at_playhead_q();
+        }
+        if w_key {
+            self.trim_end_at_playhead_w();
+        }
         if split {
             self.split_at_playhead();
         }
-        if del {
-            if self.left_tab == crate::state::LeftTab::Media && !self.selected_media_ids.is_empty()
+        if ripple_del {
+            self.ripple_delete_selected_clips();
+        } else if del {
+            // INVARIANT: Timeline clip selection ALWAYS takes priority over Media bin selection,
+            // so Delete after Split removes only the selected clip part. When no timeline clip is
+            // selected and the user selects asset(s) in the Media tab, Delete removes those assets
+            // and their timeline clips.
+            if self.selected_clip_id.is_some() || !self.selected_clip_ids.is_empty() {
+                self.delete_selected_clip();
+            } else if self.left_tab == crate::state::LeftTab::Media
+                && !self.selected_media_ids.is_empty()
             {
                 let ids = self.selected_media_ids.clone();
                 self.delete_media_assets(ids);
-            } else {
-                self.delete_selected_clip();
             }
         }
         if undo {
@@ -212,10 +301,14 @@ impl YuiCutApp {
         if redo {
             self.redo();
         }
-        if copy {
+        if copy_attrs {
+            self.copy_clip_attributes();
+        } else if copy {
             self.copy_selected_clips();
         }
-        if paste {
+        if paste_attrs {
+            self.paste_clip_attributes();
+        } else if paste {
             self.paste_clipboard_clips();
         }
         if dup {
@@ -234,13 +327,14 @@ impl YuiCutApp {
             ui::top_bar::save_current_project(self, false);
         }
         let frame_us = (1_000_000.0 / self.active_media_fps().max(1.0)).round() as i64;
+        let step_us = if shift_held { frame_us * 10 } else { frame_us };
         if left {
             self.stop_playback();
-            self.playhead_us = (self.playhead_us - frame_us).max(0);
+            self.playhead_us = (self.playhead_us - step_us).max(0);
         }
         if right {
             self.stop_playback();
-            self.playhead_us += frame_us;
+            self.playhead_us += step_us;
         }
     }
 }
@@ -467,5 +561,102 @@ mod tests {
             yuicut_core::TextStyle::title_center("No insertar"),
         );
         assert_eq!(app.project.tracks[t_idx].clips.len(), 1);
+    }
+
+    #[test]
+    fn test_delete_key_after_split_deletes_only_selected_clip_and_beats_media_selection() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_filmora_theme(&ctx);
+        let mut app = crate::state::YuiCutApp::new_for_test(ctx.clone());
+
+        let asset = yuicut_core::MediaAsset {
+            id: uuid::Uuid::new_v4(),
+            path: std::path::PathBuf::from("split_test.mp4"),
+            name: "split_test.mp4".to_string(),
+            kind: yuicut_core::MediaKind::Video,
+            duration_us: yuicut_core::secs_to_us(10.0),
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let asset_id = asset.id;
+        app.project.assets.push(asset);
+
+        let v_idx = app
+            .project
+            .first_track_index(yuicut_core::TrackKind::Video)
+            .unwrap();
+        app.append_asset_to_timeline(asset_id);
+        assert_eq!(app.project.tracks[v_idx].clips.len(), 1);
+
+        // Split at 4.0s -> right half is automatically selected
+        app.playhead_us = yuicut_core::secs_to_us(4.0);
+        app.split_at_playhead();
+        assert_eq!(app.project.tracks[v_idx].clips.len(), 2);
+        let left_id = app.project.tracks[v_idx].clips[0].id;
+        let right_id = app.project.tracks[v_idx].clips[1].id;
+        assert_eq!(app.selected_clip_id, Some(right_id));
+        assert_eq!(app.selected_clip_ids, vec![right_id]);
+
+        // Even with Media tab active and asset selected, Delete must remove ONLY the selected clip
+        app.left_tab = crate::state::LeftTab::Media;
+        app.selected_media_ids = vec![asset_id];
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_shortcuts_and_drops(ctx);
+        });
+
+        assert_eq!(
+            app.project.assets.len(),
+            1,
+            "MediaAsset must NOT be deleted when a timeline clip is selected"
+        );
+        assert_eq!(
+            app.project.tracks[v_idx].clips.len(),
+            1,
+            "Only the selected split half should be deleted"
+        );
+        assert_eq!(app.project.tracks[v_idx].clips[0].id, left_id);
+
+        // When no timeline clip is selected and the user explicitly selects the asset in the
+        // Media tab, pressing Delete removes the asset and its remaining timeline clips.
+        app.clear_clip_selection();
+        app.left_tab = crate::state::LeftTab::Media;
+        app.selected_media_ids = vec![asset_id];
+        let input2 = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input2, |ctx| {
+            app.handle_shortcuts_and_drops(ctx);
+        });
+        assert_eq!(
+            app.project.assets.len(),
+            0,
+            "Explicitly selected MediaAsset in Media tab should be deleted by Delete"
+        );
+        assert_eq!(
+            app.project.tracks[v_idx].clips.len(),
+            0,
+            "Timeline clips referencing the deleted MediaAsset should also be removed"
+        );
     }
 }

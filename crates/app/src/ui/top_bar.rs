@@ -218,14 +218,20 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                     format!("{:.2}", app.project.fps)
                 };
                 let dirty_mark = if app.project_dirty { "*" } else { "" };
-                ui.label(
-                    RichText::new(format!(
-                        "{}{}  ·  {}x{} @ {} fps",
-                        app.project.name, dirty_mark, app.project.width, app.project.height, fps_str
-                    ))
-                    .color(TEXT_MUTED)
-                    .size(12.0),
+                let project_info = format!(
+                    "{}{}  ·  {}x{} @ {} fps",
+                    app.project.name, dirty_mark, app.project.width, app.project.height, fps_str
                 );
+                ui.scope(|ui| {
+                    ui.set_max_width(220.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&project_info).color(TEXT_MUTED).size(12.0),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&project_info);
+                });
                 ui.add_space(6.0);
                 let canvas_selected_label = if !app.project.custom_canvas {
                     t.canvas_preset_auto.to_string()
@@ -340,6 +346,40 @@ pub fn show_top_bar(app: &mut YuiCutApp, ctx: &Context) {
                                 }
                             }
                         }
+                    }
+
+                    if app.is_whisper_running() {
+                        ui.add_space(6.0);
+                        Frame::NONE
+                            .fill(BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(t.whisper_top_pill)
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(t.cancel)
+                                                    .size(11.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(egui::vec2(0.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.cancel_whisper_subtitles();
+                                    }
+                                });
+                            });
                     }
                 });
             });
@@ -567,6 +607,9 @@ pub fn show_unsaved_confirm_modal(app: &mut YuiCutApp, ctx: &Context) {
 
     if app.is_export_running() {
         app.cancel_export();
+    }
+    if app.is_whisper_running() {
+        app.cancel_whisper_subtitles();
     }
     app.pending_confirm = None;
     match action {

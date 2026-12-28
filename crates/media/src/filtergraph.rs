@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
-use yuicut_core::{us_to_secs, ClipContent, MediaKind, Project, TextStyle, TimeUs, TrackKind};
+use yuicut_core::{
+    us_to_secs, BlurKind, ClipContent, ClipKeyframes, Easing, Keyframe, KeyframeProperty,
+    MediaKind, Project, TextAnimation, TextStyle, TimeUs, TrackKind,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -326,6 +329,99 @@ pub fn build_color_eq_filter(color: &yuicut_core::ColorAdjust) -> Option<String>
     ))
 }
 
+/// Builds an FFmpeg blur or pixelate filter string for a given resolution.
+pub fn build_blur_filter(
+    blur_kind: BlurKind,
+    blur_strength: f32,
+    target_w: u32,
+    target_h: u32,
+) -> Option<String> {
+    if blur_kind == BlurKind::None || !blur_strength.is_finite() || blur_strength <= 0.01 {
+        return None;
+    }
+    let s = blur_strength.clamp(0.0, 1.0);
+    match blur_kind {
+        BlurKind::None => None,
+        BlurKind::Blur => {
+            let scale_ref = (target_w.max(target_h) as f32 / 1920.0).clamp(0.25, 2.0);
+            let raw_r = ((2.0 + s * 22.0) * scale_ref).round() as u32;
+            let max_r = (target_w.min(target_h) / 4).max(1);
+            let r = raw_r.clamp(1, max_r);
+            Some(format!("boxblur=lr={r}:lp=2"))
+        }
+        BlurKind::Pixelate => {
+            let f = (4.0 + s * 36.0).round() as u32;
+            let down_w = (target_w / f).max(2);
+            let down_h = (target_h / f).max(2);
+            Some(format!(
+                "scale={down_w}:{down_h}:flags=neighbor,scale={target_w}:{target_h}:flags=neighbor"
+            ))
+        }
+    }
+}
+
+fn build_keyframe_expr_with_var(
+    kfs: &[Keyframe],
+    clip_start_s: f64,
+    fallback: f32,
+    time_var: &str,
+) -> String {
+    if kfs.is_empty() {
+        return format!("{fallback:.4}");
+    }
+    if kfs.len() == 1 {
+        return format!("{:.4}", kfs[0].value);
+    }
+
+    let lt = if clip_start_s.abs() < 1e-6 {
+        time_var.to_string()
+    } else if clip_start_s > 0.0 {
+        format!("({time_var}-{clip_start_s:.4})")
+    } else {
+        format!("({time_var}+{:.4})", -clip_start_s)
+    };
+
+    let mut expr = format!("{:.4}", kfs[kfs.len() - 1].value);
+    for i in (0..kfs.len() - 1).rev() {
+        let t0 = kfs[i].time_us as f64 / 1_000_000.0;
+        let t1 = kfs[i + 1].time_us as f64 / 1_000_000.0;
+        let dt = (t1 - t0).max(0.0001);
+        let v0 = kfs[i].value as f64;
+        let dv = kfs[i + 1].value as f64 - v0;
+        let seg = if dv.abs() < 1e-6 {
+            format!("{v0:.4}")
+        } else {
+            let p = format!("(({lt}-{t0:.4})/{dt:.4})");
+            let eased = match kfs[i].easing {
+                Easing::Linear => p,
+                Easing::EaseIn => format!("({p}*{p})"),
+                Easing::EaseOut => format!("(1-(1-{p})*(1-{p}))"),
+                Easing::EaseInOut => format!("({p}*{p}*(3-2*{p}))"),
+            };
+            format!("({v0:.4}+({dv:.4})*{eased})")
+        };
+        expr = format!("if(lte({lt},{t1:.4}),{seg},{expr})");
+    }
+
+    let t_first = kfs[0].time_us as f64 / 1_000_000.0;
+    let v_first = kfs[0].value as f64;
+    format!("if(lte({lt},{t_first:.4}),{v_first:.4},{expr})")
+}
+
+/// Builds an FFmpeg expression string evaluating a sorted slice of `Keyframe`s.
+///
+/// `clip_start_s` offsets `t` into clip-local time:
+/// - `0.0`: `lt = t` (filters running before `setpts` / `adelay`)
+/// - `> 0.0`: `lt = (t - clip_start_s)` (filters running in timeline time, e.g. `overlay`)
+/// - `< 0.0`: `lt = (t + |clip_start_s|)` (trimmed mid-clip audio preview)
+pub fn build_keyframe_expr(kfs: &[Keyframe], clip_start_s: f64, fallback: f32) -> String {
+    build_keyframe_expr_with_var(kfs, clip_start_s, fallback, "t")
+}
+
+fn clip_has_audible_volume(clip: &yuicut_core::Clip) -> bool {
+    clip.volume > 0.001 || clip.keyframes.volume.iter().any(|k| k.value > 0.001)
+}
+
 fn append_audio_fx_filters(chain: &mut String, clip: &yuicut_core::Clip, is_export: bool) {
     if clip.audio_denoise {
         chain.push_str(",highpass=f=80,afftdn=nf=-25");
@@ -404,7 +500,15 @@ fn append_audio_clip_chain(
         a_chain.push_str(&format!(",atrim=0:{dur_s:.4},asetpts=PTS-STARTPTS"));
     }
     append_audio_fx_filters(&mut a_chain, clip, true);
-    a_chain.push_str(&format!(",volume={:.3}", clip.volume));
+    if clip.keyframes.volume.len() >= 2 {
+        let vol_expr = build_keyframe_expr(&clip.keyframes.volume, 0.0, clip.volume);
+        a_chain.push_str(&format!(",volume='{vol_expr}':eval=frame"));
+    } else {
+        let eff_vol = clip
+            .keyframes
+            .evaluate(KeyframeProperty::Volume, 0, clip.volume);
+        a_chain.push_str(&format!(",volume={eff_vol:.3}"));
+    }
     if a_fi_s > 0.001 {
         a_chain.push_str(&format!(",afade=t=in:st=0:d={a_fi_s:.4}:curve=qsin"));
     }
@@ -465,12 +569,13 @@ fn append_video_and_text_filtergraph(
     let mut current_v = "vbase".to_string();
 
     // 1. Visual media clips (bottom-to-top: V1, then V2, etc.)
-    for track in project.tracks.iter().rev() {
+    for (ti, track) in project.tracks.iter().enumerate().rev() {
         if track.kind != TrackKind::Video {
             continue;
         }
-        let collect_audio = include_video_audio && !track.muted;
-        if track.hidden && !collect_audio {
+        let visual_active = project.is_track_visually_active(ti);
+        let collect_audio = include_video_audio && project.is_track_audible(ti);
+        if !visual_active && !collect_audio {
             continue;
         }
         let mut sorted_clips: Vec<&yuicut_core::Clip> = track.clips.iter().collect();
@@ -482,9 +587,11 @@ fn append_video_and_text_filtergraph(
             let Some(asset) = project.find_asset(asset_id) else {
                 continue;
             };
-            let needs_audio =
-                collect_audio && asset.has_audio && !clip.audio_detached && clip.volume > 0.001;
-            if track.hidden && !needs_audio {
+            let needs_audio = collect_audio
+                && asset.has_audio
+                && !clip.audio_detached
+                && clip_has_audible_volume(clip);
+            if !visual_active && !needs_audio {
                 continue;
             }
 
@@ -513,14 +620,21 @@ fn append_video_and_text_filtergraph(
             let idx = *input_idx;
             *input_idx += 1;
 
-            if !track.hidden {
+            if visual_active {
                 let end_s = start_s + dur_s;
                 let v_fi_s = us_to_secs(clip.effective_fade_in_us());
                 let v_fo_s = us_to_secs(clip.fade_out_us.min(clip.duration_us));
 
                 // Video chain for this clip (transparent overlay with speed, crop, transform, flip & rotation)
                 let tr = clip.transform;
-                let scale_factor = tr.scale.clamp(0.1, 4.0) as f64;
+                let has_anim_scale = clip.keyframes.scale.len() >= 2;
+                let scale_factor = if has_anim_scale {
+                    1.0
+                } else {
+                    clip.keyframes
+                        .evaluate(KeyframeProperty::Scale, 0, tr.scale)
+                        .clamp(0.1, 4.0) as f64
+                };
                 let src_w = if asset.width > 0 {
                     asset.width as f64
                 } else {
@@ -538,8 +652,12 @@ fn append_video_and_text_filtergraph(
                 let target_w = (((src_w * vis_w * fit * scale_factor).round() as u32) / 2 * 2).max(2);
                 let target_h = (((src_h * vis_h * fit * scale_factor).round() as u32) / 2 * 2).max(2);
 
-                let speed_prefix = if asset.kind != MediaKind::Image && (speed - 1.0).abs() > 0.005 {
-                    format!("setpts=(PTS-STARTPTS)/{speed:.4},")
+                let speed_prefix = if asset.kind != MediaKind::Image {
+                    if (speed - 1.0).abs() > 0.005 {
+                        format!("setpts=(PTS-STARTPTS)/{speed:.4},")
+                    } else {
+                        "setpts=PTS-STARTPTS,".to_string()
+                    }
                 } else {
                     String::new()
                 };
@@ -557,17 +675,36 @@ fn append_video_and_text_filtergraph(
                     "[{idx}:v]{speed_prefix}{crop_prefix}scale={target_w}:{target_h}:flags=lanczos,setsar=1,fps={fps:.3}{eq_part},format=rgba"
                 );
 
+                let (blur_kind, blur_strength) = clip.effective_blur();
+                if let Some(blur_f) =
+                    build_blur_filter(blur_kind, blur_strength, target_w, target_h)
+                {
+                    v_chain.push(',');
+                    v_chain.push_str(&blur_f);
+                }
+
                 if tr.flip_h {
                     v_chain.push_str(",hflip");
                 }
                 if tr.flip_v {
                     v_chain.push_str(",vflip");
                 }
-                if tr.rotation_deg.abs() > 0.01 {
-                    let rad = (tr.rotation_deg as f64).to_radians();
+                if clip.keyframes.rotation.len() >= 2 {
+                    let rot_expr =
+                        build_keyframe_expr(&clip.keyframes.rotation, 0.0, tr.rotation_deg);
                     v_chain.push_str(&format!(
-                        ",rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})"
+                        ",rotate='({rot_expr})*PI/180':c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'"
                     ));
+                } else {
+                    let eff_rot =
+                        clip.keyframes
+                            .evaluate(KeyframeProperty::Rotation, 0, tr.rotation_deg);
+                    if eff_rot.abs() > 0.01 {
+                        let rad = (eff_rot as f64).to_radians();
+                        v_chain.push_str(&format!(
+                            ",rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})"
+                        ));
+                    }
                 }
 
                 if v_fi_s > 0.001 {
@@ -581,21 +718,55 @@ fn append_video_and_text_filtergraph(
                     // VEGAS Pro Smooth Cubic (3t^2 - 2t^3) on 8-bit alpha channel via LUT
                     v_chain.push_str(",lut=a='clip(val*val*(765-2*val)/65025,0,255)'");
                 }
-                if clip.opacity < 0.999 {
+                if clip.keyframes.opacity.len() >= 2 {
+                    let op_expr =
+                        build_keyframe_expr_with_var(&clip.keyframes.opacity, 0.0, clip.opacity, "T");
                     v_chain.push_str(&format!(
-                        ",colorchannelmixer=aa={:.3}",
-                        clip.opacity.clamp(0.0, 1.0)
+                        ",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip({op_expr},0,1)'"
+                    ));
+                } else {
+                    let eff_op = clip
+                        .keyframes
+                        .evaluate(KeyframeProperty::Opacity, 0, clip.opacity)
+                        .clamp(0.0, 1.0);
+                    if eff_op < 0.999 {
+                        v_chain.push_str(&format!(",colorchannelmixer=aa={eff_op:.3}"));
+                    }
+                }
+
+                if has_anim_scale {
+                    let s_expr = build_keyframe_expr(&clip.keyframes.scale, 0.0, tr.scale);
+                    v_chain.push_str(&format!(
+                        ",scale=w='max(2,trunc((iw*{s_expr})/2)*2)':h='max(2,trunc((ih*{s_expr})/2)*2)':eval=frame:flags=bilinear"
                     ));
                 }
 
                 v_chain.push_str(&format!(",setpts=PTS-STARTPTS+{start_s:.4}/TB[vc{idx}]"));
                 filter_parts.push(v_chain);
 
-                let px = tr.pos_x.clamp(-1.0, 1.0);
-                let py = tr.pos_y.clamp(-1.0, 1.0);
+                let x_param = if clip.keyframes.pos_x.len() >= 2 {
+                    let px_expr = build_keyframe_expr(&clip.keyframes.pos_x, start_s, tr.pos_x);
+                    format!("x='(W-w)/2+(({px_expr})*W)'")
+                } else {
+                    let px = clip
+                        .keyframes
+                        .evaluate(KeyframeProperty::PosX, 0, tr.pos_x)
+                        .clamp(-1.0, 1.0);
+                    format!("x=(W-w)/2+({px:.4}*W)")
+                };
+                let y_param = if clip.keyframes.pos_y.len() >= 2 {
+                    let py_expr = build_keyframe_expr(&clip.keyframes.pos_y, start_s, tr.pos_y);
+                    format!("y='(H-h)/2+(({py_expr})*H)'")
+                } else {
+                    let py = clip
+                        .keyframes
+                        .evaluate(KeyframeProperty::PosY, 0, tr.pos_y)
+                        .clamp(-1.0, 1.0);
+                    format!("y=(H-h)/2+({py:.4}*H)")
+                };
                 let next_v = format!("vmix{idx}");
                 filter_parts.push(format!(
-                    "[{current_v}][vc{idx}]overlay=x=(W-w)/2+({px:.4}*W):y=(H-h)/2+({py:.4}*H):eof_action=pass:shortest=0:enable='between(t,{start_s:.4},{end_s:.4})'[{next_v}]"
+                    "[{current_v}][vc{idx}]overlay={x_param}:{y_param}:eof_action=pass:shortest=0:enable='between(t,{start_s:.4},{end_s:.4})'[{next_v}]"
                 ));
                 current_v = next_v;
             }
@@ -620,8 +791,8 @@ fn append_video_and_text_filtergraph(
     // 2. Text / Title overlays (drawn on top of all video tracks, with Fade-in & Fade-out)
     let mut text_idx = 0usize;
     let font_file = default_font_file();
-    for track in project.tracks.iter().rev() {
-        if track.hidden || track.kind != TrackKind::Text {
+    for (ti, track) in project.tracks.iter().enumerate().rev() {
+        if track.kind != TrackKind::Text || !project.is_track_visually_active(ti) {
             continue;
         }
         for clip in &track.clips {
@@ -659,8 +830,8 @@ fn append_standalone_audio_tracks(
     input_idx: &mut usize,
     audio_labels: &mut Vec<String>,
 ) {
-    for track in &project.tracks {
-        if track.muted || track.kind != TrackKind::Audio {
+    for (ti, track) in project.tracks.iter().enumerate() {
+        if track.kind != TrackKind::Audio || !project.is_track_audible(ti) {
             continue;
         }
         for clip in &track.clips {
@@ -670,7 +841,7 @@ fn append_standalone_audio_tracks(
             let Some(asset) = project.find_asset(asset_id) else {
                 continue;
             };
-            if !asset.has_audio || clip.volume <= 0.001 {
+            if !asset.has_audio || !clip_has_audible_volume(clip) {
                 continue;
             }
 
@@ -725,8 +896,8 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
         let mut audio_labels: Vec<String> = Vec::new();
         let mut input_idx: usize = 0;
 
-        for track in project.tracks.iter().rev() {
-            if track.muted || track.kind != TrackKind::Video {
+        for (ti, track) in project.tracks.iter().enumerate().rev() {
+            if track.kind != TrackKind::Video || !project.is_track_audible(ti) {
                 continue;
             }
             let mut sorted_clips: Vec<&yuicut_core::Clip> = track.clips.iter().collect();
@@ -738,7 +909,7 @@ pub fn build_export_command_args(project: &Project, settings: &ExportSettings) -
                 let Some(asset) = project.find_asset(asset_id) else {
                     continue;
                 };
-                if !asset.has_audio || clip.audio_detached || clip.volume <= 0.001 {
+                if !asset.has_audio || clip.audio_detached || !clip_has_audible_volume(clip) {
                     continue;
                 }
 
@@ -892,8 +1063,36 @@ pub fn build_snapshot_command_args(
     for track in &mut sliced.tracks {
         for clip in &mut track.clips {
             if let Some((_, orig)) = project.find_clip(clip.id) {
+                clip.transform = orig.effective_transform_at(t);
                 clip.opacity = orig.effective_opacity_at(t);
+                if let ClipContent::Text(ref mut style) = clip.content {
+                    if style.animation_in != TextAnimation::None {
+                        let local_us = (t - orig.timeline_start_us).max(0);
+                        let anim_us = style.effective_anim_in_us();
+                        if local_us < anim_us {
+                            let p = (local_us as f32 / anim_us as f32).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - p).powi(2);
+                            let anim_alpha = match style.animation_in {
+                                TextAnimation::Pop => ease,
+                                TextAnimation::Fade
+                                | TextAnimation::SlideUp
+                                | TextAnimation::SlideDown => p,
+                                TextAnimation::None => 1.0,
+                            };
+                            clip.opacity = (clip.opacity * anim_alpha).clamp(0.0, 1.0);
+                            let y_offset_norm = match style.animation_in {
+                                TextAnimation::SlideUp => (60.0 / 1080.0) * (1.0 - ease),
+                                TextAnimation::SlideDown => -(60.0 / 1080.0) * (1.0 - ease),
+                                TextAnimation::Pop => (18.0 / 1080.0) * (1.0 - ease),
+                                TextAnimation::Fade | TextAnimation::None => 0.0,
+                            };
+                            style.pos_y = (style.pos_y + y_offset_norm).clamp(0.0, 1.0);
+                        }
+                        style.animation_in = TextAnimation::None;
+                    }
+                }
             }
+            clip.keyframes = ClipKeyframes::default();
             clip.fade_in_us = 0;
             clip.fade_out_us = 0;
             clip.transition_in = None;
@@ -1141,13 +1340,15 @@ pub fn build_audio_preview_command_args(project: &Project, start_us: TimeUs) -> 
     let mut audio_labels: Vec<String> = Vec::new();
     let mut input_idx: usize = 0;
 
-    for track in &project.tracks {
-        if track.muted || !matches!(track.kind, TrackKind::Video | TrackKind::Audio) {
+    for (ti, track) in project.tracks.iter().enumerate() {
+        if !project.is_track_audible(ti)
+            || !matches!(track.kind, TrackKind::Video | TrackKind::Audio)
+        {
             continue;
         }
         for clip in &track.clips {
             if clip.timeline_end_us() <= start_us
-                || clip.volume <= 0.001
+                || !clip_has_audible_volume(clip)
                 || (track.kind == TrackKind::Video && clip.audio_detached)
             {
                 continue;
@@ -1204,10 +1405,17 @@ pub fn build_audio_preview_command_args(project: &Project, start_us: TimeUs) -> 
                 chain.push_str(&format!(",atrim=0:{play_dur_s:.4},asetpts=PTS-STARTPTS"));
             }
             append_audio_fx_filters(&mut chain, clip, false);
-            chain.push_str(&format!(
-                ",aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,volume={:.3}",
-                clip.volume
-            ));
+            chain.push_str(",aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo");
+            if clip.keyframes.volume.len() >= 2 {
+                let skip_s = us_to_secs(clip_offset_us);
+                let vol_expr = build_keyframe_expr(&clip.keyframes.volume, -skip_s, clip.volume);
+                chain.push_str(&format!(",volume='{vol_expr}':eval=frame"));
+            } else {
+                let eff_vol = clip
+                    .keyframes
+                    .evaluate(KeyframeProperty::Volume, 0, clip.volume);
+                chain.push_str(&format!(",volume={eff_vol:.3}"));
+            }
 
             let fi_clamped = clip.effective_fade_in_us();
             if fi_clamped > clip_offset_us {
@@ -1351,13 +1559,39 @@ fn build_drawtext_filter(
         format!("{clip_alpha:.3}")
     };
 
+    let pos_x = style.pos_x.clamp(0.0, 1.0);
+    let pos_y = style.pos_y.clamp(0.0, 1.0);
+    let y_base = format!("(h-text_h)*{pos_y:.4}");
+
+    let (final_alpha_expr, y_param) = if style.animation_in != TextAnimation::None {
+        let anim_d = (style.effective_anim_in_us() as f64 / 1_000_000.0).max(0.05);
+        let p_expr = format!("min(1,max(0,(t-{start_s:.4})/{anim_d:.4}))");
+        let ease_expr = format!("(1-pow(1-{p_expr},2))");
+        let anim_alpha = match style.animation_in {
+            TextAnimation::Pop => format!("{alpha_expr}*{ease_expr}"),
+            TextAnimation::Fade | TextAnimation::SlideUp | TextAnimation::SlideDown => {
+                format!("{alpha_expr}*{p_expr}")
+            }
+            TextAnimation::None => unreachable!(),
+        };
+        let slide_px = (60.0 * scale_h).round().max(8.0);
+        let pop_px = (18.0 * scale_h).round().max(4.0);
+        let y_expr = match style.animation_in {
+            TextAnimation::SlideUp => format!("y='{y_base}+{slide_px:.1}*(1-{ease_expr})'"),
+            TextAnimation::SlideDown => format!("y='{y_base}-{slide_px:.1}*(1-{ease_expr})'"),
+            TextAnimation::Pop => format!("y='{y_base}+{pop_px:.1}*(1-{ease_expr})'"),
+            TextAnimation::Fade | TextAnimation::None => format!("y={y_base}"),
+        };
+        (anim_alpha, y_expr)
+    } else {
+        (alpha_expr, format!("y={y_base}"))
+    };
+
     let mut filter = format!(
         "drawtext=fontfile='{resolved_font}':text='{escaped}':expansion=none:fontsize={scaled_font}:\
-         fontcolor={font_hex}@{font_alpha:.3}:alpha='{alpha_expr}':\
-         x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4}:\
-         enable='between(t,{start_s:.4},{end_s:.4})'",
-        style.pos_x.clamp(0.0, 1.0),
-        style.pos_y.clamp(0.0, 1.0)
+         fontcolor={font_hex}@{font_alpha:.3}:alpha='{final_alpha_expr}':\
+         x=(w-text_w)*{pos_x:.4}:{y_param}:\
+         enable='between(t,{start_s:.4},{end_s:.4})'"
     );
 
     if style.outline_width > 0.05 {
@@ -2349,5 +2583,842 @@ mod tests {
             .expect("preview args")
             .join(" ");
         assert!(preview_args.contains("adelay=1000:all=1"), "preview adelay mismatch: {preview_args}");
+    }
+
+    #[test]
+    fn test_filtergraph_track_solo_video_text_and_audio() {
+        let mut project = Project::new_default("SoloTest");
+        let a_v1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "v1.mp4".into(),
+            path: PathBuf::from("v1.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(2.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a_v2 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "v2.mp4".into(),
+            path: PathBuf::from("v2.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(2.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a_au1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "au1.wav".into(),
+            path: PathBuf::from("au1.wav"),
+            kind: MediaKind::Audio,
+            duration_us: secs_to_us(2.0),
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_video: false,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a_au2 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "au2.wav".into(),
+            path: PathBuf::from("au2.wav"),
+            kind: MediaKind::Audio,
+            duration_us: secs_to_us(2.0),
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_video: false,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let (v1_asset, v2_asset, au1_asset, au2_asset) = (a_v1.id, a_v2.id, a_au1.id, a_au2.id);
+        project.assets.extend([a_v1, a_v2, a_au1, a_au2]);
+
+        let v1_idx = project.first_track_index(TrackKind::Video).unwrap();
+        let v2_idx = project.tracks.len();
+        project.tracks.push(yuicut_core::Track::new("V2", TrackKind::Video));
+        let t1_idx = project.first_track_index(TrackKind::Text).unwrap();
+        let t2_idx = project.tracks.len();
+        project.tracks.push(yuicut_core::Track::new("T2", TrackKind::Text));
+        let au1_idx = project.first_track_index(TrackKind::Audio).unwrap();
+        let au2_idx = project.tracks.len();
+        project.tracks.push(yuicut_core::Track::new("A2", TrackKind::Audio));
+
+        append_media_clip(&mut project, v1_idx, v1_asset).unwrap();
+        append_media_clip(&mut project, v2_idx, v2_asset).unwrap();
+        add_text_clip_to_track(
+            &mut project,
+            t1_idx,
+            "T1",
+            TextStyle::title_center("SoloAlpha"),
+            0,
+            secs_to_us(2.0),
+        )
+        .unwrap();
+        add_text_clip_to_track(
+            &mut project,
+            t2_idx,
+            "T2",
+            TextStyle::title_center("SoloBeta"),
+            0,
+            secs_to_us(2.0),
+        )
+        .unwrap();
+        append_media_clip(&mut project, au1_idx, au1_asset).unwrap();
+        append_media_clip(&mut project, au2_idx, au2_asset).unwrap();
+
+        let video_settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let audio_settings = ExportSettings {
+            format: ExportFormat::AudioWav,
+            ..video_settings.clone()
+        };
+
+        // 1. Solo Video track V2: only V2 video/audio kept; V1, T1, T2, AU1, AU2?
+        // Note: visual solo and audio solo are independent domains or track-level per core rules.
+        project.tracks[v2_idx].solo = true;
+        let args = build_export_command_args(&project, &video_settings).join(" ");
+        assert!(args.contains("v2.mp4"), "soloed V2 must be included: {args}");
+        assert!(!args.contains("v1.mp4"), "non-solo V1 must be excluded: {args}");
+        assert!(!args.contains("au1.wav"), "non-solo AU1 must be excluded: {args}");
+        assert!(!args.contains("au2.wav"), "non-solo AU2 must be excluded: {args}");
+
+        let ao_args = build_export_command_args(&project, &audio_settings).join(" ");
+        assert!(ao_args.contains("v2.mp4"), "audio-only export must include soloed V2: {ao_args}");
+        assert!(!ao_args.contains("v1.mp4"), "audio-only export must exclude non-solo V1: {ao_args}");
+        assert!(!ao_args.contains("au1.wav"), "audio-only export must exclude non-solo AU1: {ao_args}");
+
+        let prev = build_audio_preview_command_args(&project, 0)
+            .expect("preview args")
+            .join(" ");
+        assert!(prev.contains("v2.mp4"), "preview must include soloed V2: {prev}");
+        assert!(!prev.contains("v1.mp4"), "preview must exclude non-solo V1: {prev}");
+        assert!(!prev.contains("au1.wav"), "preview must exclude non-solo AU1: {prev}");
+
+        // hidden/muted are still respected even on a soloed Video track
+        project.tracks[v2_idx].hidden = true;
+        let hidden_args = build_export_command_args(&project, &video_settings).join(" ");
+        assert!(!hidden_args.contains("[0:v]"), "soloed+hidden V2 must skip video chain: {hidden_args}");
+        assert!(hidden_args.contains("[0:a]"), "soloed+hidden+unmuted V2 must keep audio: {hidden_args}");
+
+        project.tracks[v2_idx].muted = true;
+        let hm_args = build_export_command_args(&project, &video_settings).join(" ");
+        assert!(!hm_args.contains("v2.mp4"), "soloed+hidden+muted V2 must be excluded: {hm_args}");
+        assert!(
+            build_audio_preview_command_args(&project, 0).is_none(),
+            "soloed+muted V2 with no other soloed audible track must yield no audio preview"
+        );
+        project.tracks[v2_idx].hidden = false;
+        project.tracks[v2_idx].muted = false;
+        project.tracks[v2_idx].solo = false;
+
+        // 2. Solo Text track T2: only T2 text drawn; hidden still respected on soloed text track
+        project.tracks[t2_idx].solo = true;
+        let txt_args = build_export_command_args(&project, &video_settings).join(" ");
+        assert!(txt_args.contains("SoloBeta"), "soloed T2 must be rendered: {txt_args}");
+        assert!(!txt_args.contains("SoloAlpha"), "non-solo T1 must be excluded: {txt_args}");
+
+        project.tracks[t2_idx].hidden = true;
+        let txt_hidden = build_export_command_args(&project, &video_settings).join(" ");
+        assert!(!txt_hidden.contains("SoloBeta"), "soloed+hidden T2 must be excluded: {txt_hidden}");
+        project.tracks[t2_idx].hidden = false;
+        project.tracks[t2_idx].solo = false;
+
+        // 3. Solo Audio track AU2: only AU2 audible in export and preview; muted still respected
+        project.tracks[au2_idx].solo = true;
+        let au_export = build_export_command_args(&project, &audio_settings).join(" ");
+        assert!(au_export.contains("au2.wav"), "soloed AU2 must be exported: {au_export}");
+        assert!(!au_export.contains("au1.wav"), "non-solo AU1 must be excluded: {au_export}");
+        assert!(!au_export.contains("v1.mp4"), "non-solo V1 must be excluded: {au_export}");
+
+        let au_prev = build_audio_preview_command_args(&project, 0)
+            .expect("preview args")
+            .join(" ");
+        assert!(au_prev.contains("au2.wav"), "preview must include soloed AU2: {au_prev}");
+        assert!(!au_prev.contains("au1.wav"), "preview must exclude non-solo AU1: {au_prev}");
+        assert!(!au_prev.contains("v1.mp4"), "preview must exclude non-solo V1: {au_prev}");
+
+        project.tracks[au2_idx].muted = true;
+        assert!(
+            build_audio_preview_command_args(&project, 0).is_none(),
+            "soloed+muted AU2 must yield no audio preview"
+        );
+        let au_muted = build_export_command_args(&project, &audio_settings).join(" ");
+        assert!(!au_muted.contains("au2.wav"), "soloed+muted AU2 must be excluded: {au_muted}");
+    }
+
+    #[test]
+    fn test_build_blur_filter_blur_pixelate_and_clamping() {
+        assert!(build_blur_filter(BlurKind::None, 0.8, 1920, 1080).is_none());
+        assert!(build_blur_filter(BlurKind::Blur, 0.0, 1920, 1080).is_none());
+        assert!(build_blur_filter(BlurKind::Blur, 0.01, 1920, 1080).is_none());
+        assert!(build_blur_filter(BlurKind::Blur, f32::NAN, 1920, 1080).is_none());
+
+        // Normal 1080p blur at 50%: scale_ref = 1.0, raw_r = round(2 + 11) = 13, max_r = 270 -> 13
+        let blur_hd = build_blur_filter(BlurKind::Blur, 0.5, 1920, 1080).unwrap();
+        assert_eq!(blur_hd, "boxblur=lr=13:lp=2");
+
+        // Preview-scaled 960x540 blur at 50%: scale_ref = 0.5, raw_r = round(13 * 0.5) = 7
+        let blur_preview = build_blur_filter(BlurKind::Blur, 0.5, 960, 540).unwrap();
+        assert_eq!(blur_preview, "boxblur=lr=7:lp=2");
+
+        // Small 16x16 clip at 100%: scale_ref clamped to 0.25, raw_r = 6, max_r = (16 / 4) = 4 -> clamped to 4
+        let blur_small = build_blur_filter(BlurKind::Blur, 1.0, 16, 16).unwrap();
+        assert_eq!(blur_small, "boxblur=lr=4:lp=2");
+
+        // Pixelate at 50% on 1280x720: f = round(4 + 18) = 22 -> down 58x32, up 1280x720
+        let pix = build_blur_filter(BlurKind::Pixelate, 0.5, 1280, 720).unwrap();
+        assert_eq!(
+            pix,
+            "scale=58:32:flags=neighbor,scale=1280:720:flags=neighbor"
+        );
+    }
+
+    #[test]
+    fn test_filtergraph_clip_blur_placement() {
+        let mut project = Project::new_default("BlurExportTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(3.0),
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_video: true,
+            has_audio: false,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.blur_kind = BlurKind::Blur;
+            clip.blur_strength = 0.5;
+            clip.transform.flip_h = true;
+        }
+
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let joined = build_export_command_args(&project, &settings).join(" ");
+        assert!(
+            joined.contains(",format=rgba,boxblur=lr=13:lp=2,hflip"),
+            "expected blur right after format=rgba and before hflip: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_filtergraph_drawtext_animations() {
+        let base_style = TextStyle::title_center("Animated");
+
+        // Fade: animated alpha, static y
+        let mut fade_style = base_style.clone();
+        fade_style.animation_in = TextAnimation::Fade;
+        fade_style.anim_in_us = secs_to_us(0.5);
+        let fade_f = build_drawtext_filter(
+            &fade_style,
+            1.0,
+            3.0,
+            0.0,
+            0.0,
+            1.0,
+            1080,
+            default_font_file(),
+        );
+        assert!(
+            fade_f.contains("alpha='1.000*min(1,max(0,(t-1.0000)/0.5000))'"),
+            "unexpected Fade alpha: {fade_f}"
+        );
+        assert!(
+            fade_f.contains(":y=(h-text_h)*0.5000:"),
+            "Fade should keep static y: {fade_f}"
+        );
+
+        // SlideUp: animated alpha and y with +60.0*(1-ease)
+        let mut up_style = base_style.clone();
+        up_style.animation_in = TextAnimation::SlideUp;
+        up_style.anim_in_us = secs_to_us(0.5);
+        let up_f = build_drawtext_filter(
+            &up_style,
+            1.0,
+            3.0,
+            0.0,
+            0.0,
+            1.0,
+            1080,
+            default_font_file(),
+        );
+        assert!(
+            up_f.contains("alpha='1.000*min(1,max(0,(t-1.0000)/0.5000))'"),
+            "unexpected SlideUp alpha: {up_f}"
+        );
+        assert!(
+            up_f.contains(
+                ":y='(h-text_h)*0.5000+60.0*(1-(1-pow(1-min(1,max(0,(t-1.0000)/0.5000)),2)))':"
+            ),
+            "unexpected SlideUp y: {up_f}"
+        );
+
+        // SlideDown: animated alpha and y with -60.0*(1-ease)
+        let mut down_style = base_style.clone();
+        down_style.animation_in = TextAnimation::SlideDown;
+        down_style.anim_in_us = secs_to_us(0.5);
+        let down_f = build_drawtext_filter(
+            &down_style,
+            1.0,
+            3.0,
+            0.0,
+            0.0,
+            1.0,
+            1080,
+            default_font_file(),
+        );
+        assert!(
+            down_f.contains("alpha='1.000*min(1,max(0,(t-1.0000)/0.5000))'"),
+            "unexpected SlideDown alpha: {down_f}"
+        );
+        assert!(
+            down_f.contains(
+                ":y='(h-text_h)*0.5000-60.0*(1-(1-pow(1-min(1,max(0,(t-1.0000)/0.5000)),2)))':"
+            ),
+            "unexpected SlideDown y: {down_f}"
+        );
+
+        // Pop: eased alpha and y with +18.0*(1-ease)
+        let mut pop_style = base_style;
+        pop_style.animation_in = TextAnimation::Pop;
+        pop_style.anim_in_us = secs_to_us(0.4);
+        let pop_f = build_drawtext_filter(
+            &pop_style,
+            2.0,
+            3.0,
+            0.5,
+            0.0,
+            0.8,
+            1080,
+            default_font_file(),
+        );
+        assert!(
+            pop_f.contains("*(1-pow(1-min(1,max(0,(t-2.0000)/0.4000)),2))'"),
+            "unexpected Pop alpha: {pop_f}"
+        );
+        assert!(
+            pop_f.contains(
+                ":y='(h-text_h)*0.5000+18.0*(1-(1-pow(1-min(1,max(0,(t-2.0000)/0.4000)),2)))':"
+            ),
+            "unexpected Pop y: {pop_f}"
+        );
+    }
+
+    #[test]
+    fn test_build_keyframe_expr_all_easings_and_offsets() {
+        // 0 keyframes -> fallback
+        assert_eq!(build_keyframe_expr(&[], 0.0, 0.75), "0.7500");
+
+        // 1 keyframe -> constant keyframe value
+        let single = [Keyframe {
+            time_us: secs_to_us(1.0),
+            value: 1.5,
+            easing: Easing::Linear,
+        }];
+        assert_eq!(build_keyframe_expr(&single, 0.0, 0.25), "1.5000");
+
+        // 2 keyframes: Linear with clip_start_s = 0.0
+        let linear = [
+            Keyframe {
+                time_us: secs_to_us(0.0),
+                value: 0.0,
+                easing: Easing::Linear,
+            },
+            Keyframe {
+                time_us: secs_to_us(2.0),
+                value: 1.0,
+                easing: Easing::Linear,
+            },
+        ];
+        assert_eq!(
+            build_keyframe_expr(&linear, 0.0, 0.0),
+            "if(lte(t,0.0000),0.0000,if(lte(t,2.0000),(0.0000+(1.0000)*((t-0.0000)/2.0000)),1.0000))"
+        );
+
+        // Positive clip_start_s -> (t-start)
+        let shifted_pos = build_keyframe_expr(&linear, 3.0, 0.0);
+        assert!(shifted_pos.contains("(t-3.0000)"), "expected (t-3.0000) in: {shifted_pos}");
+
+        // Negative clip_start_s -> (t+skip)
+        let shifted_neg = build_keyframe_expr(&linear, -1.5, 0.0);
+        assert!(shifted_neg.contains("(t+1.5000)"), "expected (t+1.5000) in: {shifted_neg}");
+
+        // 4 keyframes covering EaseIn, EaseOut, EaseInOut
+        let multi = [
+            Keyframe {
+                time_us: secs_to_us(0.0),
+                value: 0.0,
+                easing: Easing::EaseIn,
+            },
+            Keyframe {
+                time_us: secs_to_us(1.0),
+                value: 1.0,
+                easing: Easing::EaseOut,
+            },
+            Keyframe {
+                time_us: secs_to_us(2.0),
+                value: 0.5,
+                easing: Easing::EaseInOut,
+            },
+            Keyframe {
+                time_us: secs_to_us(4.0),
+                value: 2.0,
+                easing: Easing::Linear,
+            },
+        ];
+        let expr = build_keyframe_expr(&multi, 0.0, 0.0);
+        // EaseIn: (p*p)
+        assert!(
+            expr.contains("(((t-0.0000)/1.0000)*((t-0.0000)/1.0000))"),
+            "missing EaseIn segment: {expr}"
+        );
+        // EaseOut: (1-(1-p)*(1-p))
+        assert!(
+            expr.contains("(1-(1-((t-1.0000)/1.0000))*(1-((t-1.0000)/1.0000)))"),
+            "missing EaseOut segment: {expr}"
+        );
+        // EaseInOut: (p*p*(3-2*p))
+        assert!(
+            expr.contains("(((t-2.0000)/2.0000)*((t-2.0000)/2.0000)*(3-2*((t-2.0000)/2.0000)))"),
+            "missing EaseInOut segment: {expr}"
+        );
+    }
+
+    #[test]
+    fn test_filtergraph_export_with_all_animated_keyframes() {
+        let mut project = Project::new_default("KeyframeExportTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "kf_clip.mp4".into(),
+            path: PathBuf::from("kf_clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.timeline_start_us = secs_to_us(1.0);
+            // Base volume 0.0 must NOT cause clip audio to be skipped when keyframes animate up
+            clip.volume = 0.0;
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosX, 0, -0.2, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosX, secs_to_us(2.0), 0.2, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosY, 0, -0.1, Easing::EaseIn);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosY, secs_to_us(2.0), 0.1, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, 0, 0.5, Easing::EaseOut);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, secs_to_us(2.0), 1.5, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Rotation, 0, 0.0, Easing::EaseInOut);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Rotation, secs_to_us(2.0), 90.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, 0, 0.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, secs_to_us(2.0), 1.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, 0, 0.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, secs_to_us(2.0), 1.0, Easing::Linear);
+        }
+
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let args = build_export_command_args(&project, &settings);
+        let fc_idx = args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("-filter_complex arg");
+        let fc = &args[fc_idx + 1];
+
+        // Scale: base 1.0x lanczos + animated eval=frame bilinear at end of v_chain
+        assert!(
+            fc.contains("scale=1920:1080:flags=lanczos,setsar=1"),
+            "expected base lanczos scale: {fc}"
+        );
+        assert!(
+            fc.contains(",scale=w='max(2,trunc((iw*if(")
+                && fc.contains(":eval=frame:flags=bilinear,setpts=PTS-STARTPTS+1.0000/TB[vc0]"),
+            "expected animated scale filter at end of v_chain right before setpts: {fc}"
+        );
+        // Rotation: hypot(iw,ih)
+        assert!(
+            fc.contains("rotate='(if(lte(t,0.0000),0.0000,") && fc.contains(":c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'"),
+            "expected animated rotate filter: {fc}"
+        );
+        // Opacity: geq uses uppercase T instead of lowercase t
+        assert!(
+            fc.contains(",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip(if(lte(T,0.0000),0.0000,"),
+            "expected animated opacity geq filter with uppercase T: {fc}"
+        );
+        assert!(!fc.contains("colorchannelmixer"), "should not use colorchannelmixer with animated opacity: {fc}");
+        // PosX / PosY in overlay (timeline time -> t-1.0000)
+        assert!(
+            fc.contains("overlay=x='(W-w)/2+((if(lte((t-1.0000),0.0000),-0.2000,"),
+            "expected animated overlay x: {fc}"
+        );
+        assert!(
+            fc.contains(":y='(H-h)/2+((if(lte((t-1.0000),0.0000),-0.1000,"),
+            "expected animated overlay y: {fc}"
+        );
+        // Volume: eval=frame in audio chain
+        assert!(
+            fc.contains(",volume='if(lte(t,0.0000),0.0000,") && fc.contains("':eval=frame"),
+            "expected animated volume filter: {fc}"
+        );
+    }
+
+    #[test]
+    fn test_audio_preview_filtergraph_with_volume_keyframes_and_mid_clip_offset() {
+        let mut project = Project::new_default("KeyframeAudioPreviewTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "bgm.wav".into(),
+            path: PathBuf::from("bgm.wav"),
+            kind: MediaKind::Audio,
+            duration_us: secs_to_us(6.0),
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_video: false,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let au1 = project.first_track_index(TrackKind::Audio).unwrap();
+        let c1 = append_media_clip(&mut project, au1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.volume = 0.0; // must still be included because keyframes animate up
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, 0, 0.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, secs_to_us(4.0), 1.0, Easing::Linear);
+        }
+
+        // From start (offset = 0)
+        let start_args = build_audio_preview_command_args(&project, 0)
+            .expect("audio preview from start")
+            .join(" ");
+        assert!(
+            start_args.contains(",volume='if(lte(t,0.0000),0.0000,")
+                && start_args.contains("':eval=frame"),
+            "expected animated volume from start: {start_args}"
+        );
+
+        // Mid-clip seek at 2.0s -> lt = (t+2.0000)
+        let mid_args = build_audio_preview_command_args(&project, secs_to_us(2.0))
+            .expect("audio preview mid-clip")
+            .join(" ");
+        assert!(
+            mid_args.contains(",volume='if(lte((t+2.0000),0.0000),0.0000,")
+                && mid_args.contains("':eval=frame"),
+            "expected animated volume with mid-clip offset (t+2.0000): {mid_args}"
+        );
+    }
+
+    #[test]
+    fn test_filtergraph_without_keyframes_preserves_static_filters() {
+        let mut project = Project::new_default("StaticFastPathTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "static.mp4".into(),
+            path: PathBuf::from("static.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(3.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.transform.scale = 0.5;
+            clip.transform.rotation_deg = 30.0;
+            clip.transform.pos_x = 0.1;
+            clip.transform.pos_y = -0.2;
+            clip.opacity = 0.8;
+            clip.volume = 0.7;
+        }
+
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let export_joined = build_export_command_args(&project, &settings).join(" ");
+        assert!(!export_joined.contains("eval=frame"), "static export must not emit eval=frame: {export_joined}");
+        assert!(!export_joined.contains("geq="), "static export must not emit geq=: {export_joined}");
+        assert!(!export_joined.contains("hypot(iw,ih)"), "static export must not emit hypot(iw,ih): {export_joined}");
+        assert!(export_joined.contains("scale=960:540:flags=lanczos"));
+        assert!(export_joined.contains("colorchannelmixer=aa=0.800"));
+        assert!(export_joined.contains("volume=0.700"));
+        assert!(export_joined.contains("overlay=x=(W-w)/2+(0.1000*W):y=(H-h)/2+(-0.2000*H)"));
+
+        let preview_joined = build_audio_preview_command_args(&project, 0)
+            .expect("static audio preview")
+            .join(" ");
+        assert!(!preview_joined.contains("eval=frame"), "static audio preview must not emit eval=frame: {preview_joined}");
+        assert!(preview_joined.contains("volume=0.700"));
+    }
+
+    #[test]
+    fn test_filtergraph_geq_opacity_uses_uppercase_t() {
+        let mut project = Project::new_default("GeqUppercaseTTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: false,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, 0, 0.2, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, secs_to_us(2.0), 1.0, Easing::Linear);
+        }
+
+        let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+        let args = build_export_command_args(&project, &settings);
+        let fc_idx = args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("-filter_complex arg");
+        let fc = &args[fc_idx + 1];
+
+        let geq_start = fc.find(",geq=").expect("expected geq filter");
+        let geq_rest = &fc[geq_start..];
+        let geq_end = geq_rest[1..]
+            .find(",setpts=")
+            .map(|i| i + 1)
+            .unwrap_or(geq_rest.len());
+        let geq_slice = &geq_rest[..geq_end];
+
+        assert!(
+            geq_slice.contains("lte(T,0.0000)") && geq_slice.contains("(T-0.0000)"),
+            "geq must use uppercase T timestamp variable: {geq_slice}"
+        );
+        assert!(
+            !geq_slice.contains("lte(t,") && !geq_slice.contains("(t-"),
+            "geq must NOT use lowercase t timestamp variable: {geq_slice}"
+        );
+        // Also verify video clip resets PTS at start of v_chain
+        assert!(
+            fc.contains("[0:v]setpts=PTS-STARTPTS,"),
+            "video clip should reset PTS at start of v_chain: {fc}"
+        );
+    }
+
+    #[test]
+    fn test_filtergraph_anim_scale_after_effects_and_pixelate() {
+        for blur_kind in [BlurKind::Blur, BlurKind::Pixelate] {
+            let mut project = Project::new_default("AnimScaleOrderTest");
+            let a1 = MediaAsset {
+                id: Uuid::new_v4(),
+                name: "clip.mp4".into(),
+                path: PathBuf::from("clip.mp4"),
+                kind: MediaKind::Video,
+                duration_us: secs_to_us(4.0),
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+                has_video: true,
+                has_audio: false,
+                modified_at_secs: None,
+            };
+            let a1_id = a1.id;
+            project.assets.push(a1);
+
+            let v1 = project.first_track_index(TrackKind::Video).unwrap();
+            let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+            {
+                let clip = project.find_clip_mut(c1).unwrap().1;
+                clip.color_adjust.brightness = 0.2;
+                clip.blur_kind = blur_kind;
+                clip.blur_strength = 0.5;
+                clip.transform.rotation_deg = 15.0;
+                clip.fade_in_us = secs_to_us(0.5);
+                clip.keyframes
+                    .set_keyframe(KeyframeProperty::Scale, 0, 0.8, Easing::Linear);
+                clip.keyframes
+                    .set_keyframe(KeyframeProperty::Scale, secs_to_us(2.0), 1.2, Easing::Linear);
+            }
+
+            let settings = ExportSettings::from_project(&project, PathBuf::from("out.mp4"), false);
+            let args = build_export_command_args(&project, &settings);
+            let fc_idx = args
+                .iter()
+                .position(|a| a == "-filter_complex")
+                .expect("-filter_complex arg");
+            let fc = &args[fc_idx + 1];
+
+            let eq_pos = fc.find("eq=").expect("expected eq=");
+            let blur_pos = match blur_kind {
+                BlurKind::Blur => fc.find("boxblur=").expect("expected boxblur="),
+                BlurKind::Pixelate => fc.find("flags=neighbor").expect("expected flags=neighbor"),
+                BlurKind::None => unreachable!(),
+            };
+            let rotate_pos = fc.find("rotate=").expect("expected rotate=");
+            let fade_pos = fc.find("fade=t=in").expect("expected fade=t=in");
+            let anim_scale_pos = fc
+                .find(":eval=frame:flags=bilinear")
+                .expect("expected animated scale eval=frame");
+            let final_setpts_pos = fc
+                .find(",setpts=PTS-STARTPTS+0.0000/TB[vc0]")
+                .expect("expected final setpts");
+
+            assert!(anim_scale_pos > eq_pos, "anim scale must come after eq=: {fc}");
+            assert!(anim_scale_pos > blur_pos, "anim scale must come after blur/pixelate: {fc}");
+            assert!(anim_scale_pos > rotate_pos, "anim scale must come after rotate=: {fc}");
+            assert!(anim_scale_pos > fade_pos, "anim scale must come after fade=: {fc}");
+            assert!(
+                anim_scale_pos < final_setpts_pos,
+                "anim scale must come right before final setpts: {fc}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_filtergraph_snapshot_bakes_animated_text_and_clears_keyframes() {
+        let mut project = Project::new_default("SnapshotAnimTextTest");
+        let a1 = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "clip.mp4".into(),
+            path: PathBuf::from("clip.mp4"),
+            kind: MediaKind::Video,
+            duration_us: secs_to_us(4.0),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_video: true,
+            has_audio: false,
+            modified_at_secs: None,
+        };
+        let a1_id = a1.id;
+        project.assets.push(a1);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = append_media_clip(&mut project, v1, a1_id).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, 0, 0.2, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, secs_to_us(2.0), 0.8, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, 0, 0.5, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, secs_to_us(2.0), 1.5, Easing::Linear);
+        }
+
+        let t1 = project.first_track_index(TrackKind::Text).unwrap();
+        let mut slide_style = TextStyle::title_center("SlideTitle");
+        slide_style.animation_in = TextAnimation::SlideUp;
+        slide_style.anim_in_us = secs_to_us(0.5);
+        add_text_clip_to_track(
+            &mut project,
+            t1,
+            "Slide",
+            slide_style,
+            0,
+            secs_to_us(4.0),
+        )
+        .unwrap();
+
+        let mut fade_style = TextStyle::title_center("FadeTitle");
+        fade_style.animation_in = TextAnimation::Fade;
+        fade_style.anim_in_us = secs_to_us(0.5);
+        add_text_clip_to_track(
+            &mut project,
+            t1,
+            "Fade",
+            fade_style,
+            0,
+            secs_to_us(4.0),
+        )
+        .unwrap();
+
+        // Mid-clip after anim_in_us (t = 1.0s): text must be fully visible (alpha='1.000'),
+        // animation_in baked out (no min(1,max(0,(t- zero-alpha trap)), and keyframes cleared.
+        let snap_after =
+            build_snapshot_command_args(&project, secs_to_us(1.0), Path::new("snap_after.png"))
+                .join(" ");
+        assert!(
+            !snap_after.contains("min(1,max(0,(t-"),
+            "snapshot must bake out text animation_in expression: {snap_after}"
+        );
+        assert!(
+            snap_after.contains("alpha='1.000'"),
+            "snapshot after anim_in_us must have full text alpha: {snap_after}"
+        );
+        assert!(
+            !snap_after.contains("geq=") && !snap_after.contains("eval=frame"),
+            "snapshot must clear keyframes so geq/eval=frame are not emitted: {snap_after}"
+        );
+        assert!(
+            snap_after.contains("colorchannelmixer=aa=0.500"),
+            "snapshot at t=1.0s must bake opacity keyframe midpoint (0.500): {snap_after}"
+        );
+
+        // Mid-animation at t = 0.25s (p = 0.5): alpha baked to 0.500, no animation expression
+        let snap_mid_anim =
+            build_snapshot_command_args(&project, secs_to_us(0.25), Path::new("snap_mid.png"))
+                .join(" ");
+        assert!(
+            !snap_mid_anim.contains("min(1,max(0,(t-"),
+            "mid-animation snapshot must bake out animation_in expression: {snap_mid_anim}"
+        );
+        assert!(
+            snap_mid_anim.contains("alpha='0.500'"),
+            "mid-animation snapshot at p=0.5 must bake text alpha to 0.500: {snap_mid_anim}"
+        );
     }
 }

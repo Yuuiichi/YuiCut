@@ -74,6 +74,133 @@ pub fn apply_color_adjust_to_image(src: &egui::ColorImage, adj: &ColorAdjust) ->
     }
 }
 
+/// Applies blur or pixelate post-processing onto a preview `ColorImage`.
+pub fn apply_blur_to_image(
+    src: &egui::ColorImage,
+    kind: BlurKind,
+    strength: f32,
+) -> egui::ColorImage {
+    if kind == BlurKind::None || !strength.is_finite() || strength <= 0.01 {
+        return src.clone();
+    }
+    let s = strength.clamp(0.0, 1.0);
+    let [w, h] = src.size;
+    if w < 2 || h < 2 {
+        return src.clone();
+    }
+
+    match kind {
+        BlurKind::None => src.clone(),
+        BlurKind::Pixelate => {
+            let base_f = 4.0 + s * 36.0;
+            let block = ((base_f * (w as f32 / 1280.0)).round() as usize).clamp(2, w.max(h).max(2));
+            let mut pixels = vec![egui::Color32::TRANSPARENT; w * h];
+            for by in (0..h).step_by(block) {
+                let bh = (by + block).min(h) - by;
+                let sy = by + bh / 2;
+                for bx in (0..w).step_by(block) {
+                    let bw = (bx + block).min(w) - bx;
+                    let sx = bx + bw / 2;
+                    let sample = src.pixels[sy * w + sx];
+                    for y in by..(by + bh) {
+                        let row = y * w;
+                        pixels[row + bx..row + bx + bw].fill(sample);
+                    }
+                }
+            }
+            egui::ColorImage {
+                size: src.size,
+                pixels,
+            }
+        }
+        BlurKind::Blur => {
+            let raw_r = ((2.0 + s * 22.0) * (w as f32 / 1280.0)).round() as usize;
+            let r = raw_r.clamp(1, (w.min(h) / 4).max(1));
+            let r_i = r as isize;
+            let w_max = (w - 1) as isize;
+            let h_max = (h - 1) as isize;
+            let win = (2 * r + 1) as u32;
+
+            let mut tmp = vec![egui::Color32::TRANSPARENT; w * h];
+            for y in 0..h {
+                let row_off = y * w;
+                let mut sr: u32 = 0;
+                let mut sg: u32 = 0;
+                let mut sb: u32 = 0;
+                let mut sa: u32 = 0;
+                for dx in -r_i..=r_i {
+                    let ix = dx.clamp(0, w_max) as usize;
+                    let px = src.pixels[row_off + ix];
+                    sr += px.r() as u32;
+                    sg += px.g() as u32;
+                    sb += px.b() as u32;
+                    sa += px.a() as u32;
+                }
+                for x in 0..w {
+                    tmp[row_off + x] = egui::Color32::from_rgba_premultiplied(
+                        (sr / win) as u8,
+                        (sg / win) as u8,
+                        (sb / win) as u8,
+                        (sa / win) as u8,
+                    );
+                    let out_x = (x as isize - r_i).clamp(0, w_max) as usize;
+                    let in_x = (x as isize + r_i + 1).clamp(0, w_max) as usize;
+                    let p_out = src.pixels[row_off + out_x];
+                    let p_in = src.pixels[row_off + in_x];
+                    sr = sr + p_in.r() as u32 - p_out.r() as u32;
+                    sg = sg + p_in.g() as u32 - p_out.g() as u32;
+                    sb = sb + p_in.b() as u32 - p_out.b() as u32;
+                    sa = sa + p_in.a() as u32 - p_out.a() as u32;
+                }
+            }
+
+            let mut out = vec![egui::Color32::TRANSPARENT; w * h];
+            let mut col_sum: Vec<[u32; 4]> = vec![[0; 4]; w];
+            for dy in -r_i..=r_i {
+                let iy = dy.clamp(0, h_max) as usize;
+                let row = &tmp[iy * w..(iy + 1) * w];
+                for (x, px) in row.iter().enumerate() {
+                    let s = &mut col_sum[x];
+                    s[0] += px.r() as u32;
+                    s[1] += px.g() as u32;
+                    s[2] += px.b() as u32;
+                    s[3] += px.a() as u32;
+                }
+            }
+            for y in 0..h {
+                let out_row = &mut out[y * w..(y + 1) * w];
+                for (x, dst) in out_row.iter_mut().enumerate() {
+                    let s = col_sum[x];
+                    *dst = egui::Color32::from_rgba_premultiplied(
+                        (s[0] / win) as u8,
+                        (s[1] / win) as u8,
+                        (s[2] / win) as u8,
+                        (s[3] / win) as u8,
+                    );
+                }
+                let out_y = (y as isize - r_i).clamp(0, h_max) as usize;
+                let in_y = (y as isize + r_i + 1).clamp(0, h_max) as usize;
+                let row_out = &tmp[out_y * w..(out_y + 1) * w];
+                let row_in = &tmp[in_y * w..(in_y + 1) * w];
+                for x in 0..w {
+                    let p_out = row_out[x];
+                    let p_in = row_in[x];
+                    let s = &mut col_sum[x];
+                    s[0] = s[0] + p_in.r() as u32 - p_out.r() as u32;
+                    s[1] = s[1] + p_in.g() as u32 - p_out.g() as u32;
+                    s[2] = s[2] + p_in.b() as u32 - p_out.b() as u32;
+                    s[3] = s[3] + p_in.a() as u32 - p_out.a() as u32;
+                }
+            }
+
+            egui::ColorImage {
+                size: src.size,
+                pixels: out,
+            }
+        }
+    }
+}
+
 impl YuiCutApp {
     pub fn update_vu_levels(&mut self, ctx: &Context) {
         let now = Instant::now();
@@ -125,7 +252,14 @@ impl YuiCutApp {
         self.video_streams.values().all(|s| s.is_ready())
     }
 
+    pub fn on_preview_resolution_changed(&mut self, ctx: &Context) {
+        self.decode_gen.fetch_add(1, Ordering::Relaxed);
+        self.pending_keys.clear();
+        ctx.request_repaint();
+    }
+
     pub fn clear_preview_textures(&mut self) {
+        self.decode_gen.fetch_add(1, Ordering::Relaxed);
         let mut removed = Vec::new();
         for mut pt in self.preview_textures.drain().map(|(_, v)| v) {
             if let Some(h) = pt.take_handle() {
@@ -180,9 +314,11 @@ impl YuiCutApp {
     }
 
     pub(super) fn start_video_streams_at_playhead(&mut self) {
+        self.live_playhead_us
+            .store(self.playhead_us, Ordering::Relaxed);
         let active_clips = active_visual_clips_at(&self.project, self.playhead_us);
         let mut wanted_ids: HashSet<Uuid> = HashSet::new();
-        let mut to_start: Vec<(Uuid, MediaAsset, TimeUs, TimeUs, f32, ColorAdjust)> = Vec::new();
+        let mut to_start = Vec::new();
 
         for item in &active_clips {
             if item.track_kind != TrackKind::Video {
@@ -203,6 +339,8 @@ impl YuiCutApp {
             let src_start_us = item.clip.source_time_at(self.playhead_us);
             let remaining_us = (item.clip.timeline_end_us() - self.playhead_us).max(16_000);
             let speed = item.clip.effective_speed();
+            let blur = item.clip.effective_blur();
+            let blur_key = item.clip.blur_cache_key();
             wanted_ids.insert(item.clip.id);
             to_start.push((
                 item.clip.id,
@@ -211,6 +349,8 @@ impl YuiCutApp {
                 remaining_us,
                 speed,
                 item.clip.color_adjust,
+                blur,
+                blur_key,
             ));
         }
 
@@ -226,15 +366,17 @@ impl YuiCutApp {
             }
         }
 
-        for (clip_id, asset, src_start_us, remaining_us, speed, color_adjust) in to_start {
+        for (clip_id, asset, src_start_us, remaining_us, speed, color_adjust, blur, blur_key) in to_start {
             let key = VideoStreamKey {
                 clip_id,
                 asset_id: asset.id,
                 max_width: self.preview_max_width,
                 speed_milli: (speed * 1000.0).round() as u32,
                 color_key: color_adjust.cache_key(),
+                blur_key,
             };
             let notify_ctx = self.egui_ctx.clone();
+            let live_playhead = Arc::clone(&self.live_playhead_us);
             let stream = self.video_streams.entry(clip_id).or_default();
             stream.start(
                 &self.backend.ffmpeg_path,
@@ -245,6 +387,8 @@ impl YuiCutApp {
                 remaining_us,
                 speed,
                 color_adjust,
+                blur,
+                live_playhead,
                 move || {
                     notify_ctx.request_repaint();
                 },
@@ -328,6 +472,8 @@ impl YuiCutApp {
     /// Ensures every active video/image clip at `playhead_us` has an up-to-date GPU texture
     /// in `preview_textures`, pruning and retiring handles for inactive layers.
     pub fn sync_preview_frames(&mut self, ctx: &Context) -> Vec<ActiveVisualClip> {
+        self.live_playhead_us
+            .store(self.playhead_us, Ordering::Relaxed);
         let active_clips = active_visual_clips_at(&self.project, self.playhead_us);
         let active_video_ids: HashSet<Uuid> = active_clips
             .iter()
@@ -364,7 +510,6 @@ impl YuiCutApp {
             }
         }
 
-        let mut restarted_any_video_stream = false;
         for item in &active_clips {
             if item.track_kind != TrackKind::Video {
                 continue;
@@ -381,29 +526,31 @@ impl YuiCutApp {
 
             let clip_id = item.clip.id;
             let src_time_us = item.clip.source_time_at(self.playhead_us);
+            let blur = item.clip.effective_blur();
+            let blur_key = item.clip.blur_cache_key();
 
             if self.is_playing && asset_kind == MediaKind::Video {
-                let Some(asset) = self.playback_asset(asset_id) else {
-                    continue;
-                };
                 let speed = item.clip.effective_speed();
                 let color_adjust = item.clip.color_adjust;
                 let key = VideoStreamKey {
                     clip_id,
-                    asset_id: asset.id,
+                    asset_id,
                     max_width: self.preview_max_width,
                     speed_milli: (speed * 1000.0).round() as u32,
                     color_key: color_adjust.cache_key(),
+                    blur_key,
                 };
                 let needs_start = self
                     .video_streams
                     .get(&clip_id)
                     .is_none_or(|s| s.active_key() != Some(key));
                 if needs_start {
-                    self.playback_anchor = None;
-                    restarted_any_video_stream = true;
+                    let Some(asset) = self.playback_asset(asset_id) else {
+                        continue;
+                    };
                     let remaining_us = (item.clip.timeline_end_us() - self.playhead_us).max(16_000);
                     let notify_ctx = self.egui_ctx.clone();
+                    let live_playhead = Arc::clone(&self.live_playhead_us);
                     let stream = self.video_streams.entry(clip_id).or_default();
                     stream.start(
                         &self.backend.ffmpeg_path,
@@ -414,6 +561,8 @@ impl YuiCutApp {
                         remaining_us,
                         speed,
                         color_adjust,
+                        blur,
+                        live_playhead,
                         move || {
                             notify_ctx.request_repaint();
                         },
@@ -424,7 +573,7 @@ impl YuiCutApp {
                         self.preview_textures
                             .entry(clip_id)
                             .or_default()
-                            .update_streaming(ctx, rgba_frame_to_color_image(&frame));
+                            .update_streaming(ctx, rgba_frame_to_color_image_opaque(&frame));
                         stream.recycle_buffer(frame.data);
                     }
                 }
@@ -437,21 +586,33 @@ impl YuiCutApp {
             if self.preview_textures.get(&clip_id).is_some_and(|pt| {
                 pt.current_key() == Some(key)
                     && pt.current_color_key() == color_key
+                    && pt.current_blur_key() == blur_key
                     && pt.texture().is_some()
             }) {
                 continue;
             }
 
             if let Some(cached) = self.frame_cache.get(&key) {
-                let display_img = if color_adj.is_identity() {
+                let display_img = if color_adj.is_identity() && blur.0 == BlurKind::None {
                     cached
                 } else {
-                    Arc::new(apply_color_adjust_to_image(&cached, &color_adj))
+                    let colored = if color_adj.is_identity() {
+                        None
+                    } else {
+                        Some(apply_color_adjust_to_image(&cached, &color_adj))
+                    };
+                    let final_img = match (colored, blur.0 != BlurKind::None) {
+                        (Some(c), true) => apply_blur_to_image(&c, blur.0, blur.1),
+                        (Some(c), false) => c,
+                        (None, true) => apply_blur_to_image(&cached, blur.0, blur.1),
+                        (None, false) => unreachable!(),
+                    };
+                    Arc::new(final_img)
                 };
                 self.preview_textures
                     .entry(clip_id)
                     .or_default()
-                    .update_with_color(ctx, key, color_key, display_img);
+                    .update_with_effects(ctx, key, color_key, blur_key, display_img);
             } else if self.pending_keys.insert(key) {
                 if let Some(asset) = self.playback_asset(asset_id) {
                     let _ = self.decode_tx.send(DecodeRequest {
@@ -459,24 +620,12 @@ impl YuiCutApp {
                         clip_id,
                         asset,
                         time_us: src_time_us,
-                        max_width: self.preview_max_width,
+                        gen: self.decode_gen.load(Ordering::Relaxed),
                     });
                 } else {
                     self.pending_keys.remove(&key);
                 }
             }
-        }
-
-        if restarted_any_video_stream && self.is_playing {
-            let audio_ctx = self.egui_ctx.clone();
-            self.audio_player.start(
-                &self.backend.ffmpeg_path,
-                &self.project,
-                self.playhead_us,
-                move || {
-                    audio_ctx.request_repaint();
-                },
-            );
         }
 
         active_clips

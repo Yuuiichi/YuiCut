@@ -88,6 +88,14 @@ pub struct Strings {
     pub prefs_auto_proxy_over_1080p: &'static str,
     pub prefs_clear_proxy_cache: &'static str,
     pub prefs_portable_hint: &'static str,
+    pub prefs_whisper_section: &'static str,
+    pub prefs_whisper_cli: &'static str,
+    pub prefs_whisper_cli_placeholder: &'static str,
+    pub prefs_whisper_model: &'static str,
+    pub prefs_whisper_model_placeholder: &'static str,
+    pub prefs_whisper_language: &'static str,
+    pub prefs_whisper_lang_auto: &'static str,
+    pub prefs_whisper_autodetected: &'static str,
 
     // Left panel tabs & drop overlay
     pub tab_media: &'static str,
@@ -139,6 +147,14 @@ pub struct Strings {
     pub titles_badge_name: &'static str,
     pub titles_badge_btn: &'static str,
     pub titles_badge_default: &'static str,
+    pub titles_whisper_section: &'static str,
+    pub titles_whisper_btn: &'static str,
+    pub titles_whisper_btn_tip: &'static str,
+    pub whisper_status_running: &'static str,
+    pub whisper_top_pill: &'static str,
+    pub whisper_status_empty: &'static str,
+    pub whisper_err_no_audio: &'static str,
+    pub whisper_err_missing_config: &'static str,
 
     // Inspector tab
     pub insp_no_clip_title: &'static str,
@@ -200,6 +216,18 @@ pub struct Strings {
     pub insp_brightness: &'static str,
     pub insp_contrast: &'static str,
     pub insp_saturation: &'static str,
+    pub insp_effect_card: &'static str,
+    pub insp_blur_none: &'static str,
+    pub insp_blur_blur: &'static str,
+    pub insp_blur_pixelate: &'static str,
+    pub insp_blur_strength: &'static str,
+    pub insp_text_anim_card: &'static str,
+    pub insp_text_anim_none: &'static str,
+    pub insp_text_anim_fade: &'static str,
+    pub insp_text_anim_slide_up: &'static str,
+    pub insp_text_anim_slide_down: &'static str,
+    pub insp_text_anim_pop: &'static str,
+    pub insp_text_anim_duration: &'static str,
     pub insp_fade_card: &'static str,
     pub insp_fade_in: &'static str,
     pub insp_fade_out: &'static str,
@@ -214,6 +242,15 @@ pub struct Strings {
     pub insp_swatch_purple: &'static str,
     pub insp_swatch_cyan: &'static str,
     pub insp_swatch_black: &'static str,
+    pub insp_keyframes: &'static str,
+    pub insp_kf_toggle_tip: &'static str,
+    pub insp_kf_prev_tip: &'static str,
+    pub insp_kf_next_tip: &'static str,
+    pub insp_kf_easing: &'static str,
+    pub insp_kf_easing_linear: &'static str,
+    pub insp_kf_easing_ease_in: &'static str,
+    pub insp_kf_easing_ease_out: &'static str,
+    pub insp_kf_easing_ease_in_out: &'static str,
 
     // Preview panel
     pub preview_empty_sub: &'static str,
@@ -275,6 +312,8 @@ pub struct Strings {
     pub tl_unlock_tip: &'static str,
     pub tl_mute_tip: &'static str,
     pub tl_unmute_tip: &'static str,
+    pub tl_solo_tip: &'static str,
+    pub tl_unsolo_tip: &'static str,
     pub tl_hide_tip: &'static str,
     pub tl_show_tip: &'static str,
     pub tl_add_text_tip: &'static str,
@@ -300,9 +339,15 @@ pub struct Strings {
     pub tl_ctx_paste: &'static str,
     pub tl_ctx_duplicate: &'static str,
     pub tl_ctx_delete: &'static str,
+    pub tl_ctx_ripple_delete: &'static str,
+    pub tl_ctx_copy_attrs: &'static str,
+    pub tl_ctx_paste_attrs: &'static str,
+    pub tl_ctx_close_gap: &'static str,
     pub tl_ctx_add_crossfade: &'static str,
     pub tl_ctx_remove_transition: &'static str,
     pub tl_ctx_freeze_frame: &'static str,
+    pub tl_ctx_generate_subtitles: &'static str,
+    pub tl_ctx_delete_keyframe: &'static str,
 
     // Export modal & errors
     pub export_title: &'static str,
@@ -371,11 +416,17 @@ pub struct Strings {
     pub help_sc_play_pause: &'static str,
     pub help_sc_jkl: &'static str,
     pub help_sc_step: &'static str,
+    pub help_sc_step_10: &'static str,
     pub help_sc_home_end: &'static str,
+    pub help_sc_edit_points: &'static str,
     pub help_sc_split: &'static str,
+    pub help_sc_trim_q: &'static str,
+    pub help_sc_trim_w: &'static str,
     pub help_sc_delete: &'static str,
+    pub help_sc_ripple_delete: &'static str,
     pub help_sc_undo_redo: &'static str,
     pub help_sc_copy_paste: &'static str,
+    pub help_sc_copy_paste_attrs: &'static str,
     pub help_sc_range: &'static str,
     pub help_sc_marker: &'static str,
     pub help_sc_zoom_fit: &'static str,
@@ -384,8 +435,11 @@ pub struct Strings {
     pub help_sc_help: &'static str,
     pub help_key_space: &'static str,
     pub help_key_left_right: &'static str,
+    pub help_key_shift_left_right: &'static str,
+    pub help_key_up_down: &'static str,
     pub help_key_home_end: &'static str,
     pub help_key_del: &'static str,
+    pub help_key_shift_del: &'static str,
 }
 
 impl Strings {
@@ -506,17 +560,35 @@ impl Strings {
         }
     }
 
-    pub fn fmt_volume_drag(&self, pct: f32) -> String {
-        match self.tab_media {
-            "Media" => format!("Volume: {pct:.0}%"),
-            _ => format!("Volumen: {pct:.0}%"),
-        }
+    pub fn fmt_volume_drag(&self, volume: f32) -> String {
+        let pct = (volume * 100.0).round();
+        let db_str = if volume <= 0.001 {
+            "-∞ dB".to_string()
+        } else {
+            let mut db = 20.0 * volume.log10();
+            if db.abs() < 0.05 {
+                db = 0.0;
+            }
+            if db == 0.0 {
+                "0.0 dB".to_string()
+            } else {
+                format!("{db:+.1} dB")
+            }
+        };
+        format!("{pct:.0}% ({db_str})")
     }
 
     pub fn fmt_export_dest(&self, path: &str) -> String {
         match self.tab_media {
             "Media" => format!("Destination: {path}"),
             _ => format!("Destino: {path}"),
+        }
+    }
+
+    pub fn fmt_whisper_done(&self, count: usize) -> String {
+        match self.tab_media {
+            "Media" => format!("Generated {count} subtitle cue(s)."),
+            _ => format!("Se generaron {count} subtítulo(s)."),
         }
     }
 }

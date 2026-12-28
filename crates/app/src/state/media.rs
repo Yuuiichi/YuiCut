@@ -180,6 +180,57 @@ impl YuiCutApp {
         }
     }
 
+    pub fn is_supported_media_path(path: &std::path::Path) -> bool {
+        if path.is_dir() {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let lower = ext.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "mp4"
+                | "mkv"
+                | "mov"
+                | "avi"
+                | "webm"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "ogg"
+                | "m4a"
+                | "aac"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+        )
+    }
+
+    pub fn import_paths_to_timeline(
+        &mut self,
+        ctx: &Context,
+        paths: Vec<PathBuf>,
+        target_track_idx: usize,
+        start_time_us: TimeUs,
+    ) {
+        let supported: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| Self::is_supported_media_path(p))
+            .collect();
+        if supported.is_empty() {
+            return;
+        }
+        self.pending_drop_batches.push(PendingTimelineDropBatch {
+            project_gen: self.project_gen,
+            target_track_idx,
+            start_time_us: start_time_us.max(0),
+            slots: supported.iter().cloned().map(|p| (p, None)).collect(),
+        });
+        self.import_paths(ctx, supported);
+    }
+
     pub fn import_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
         let mut queued = 0usize;
         for path in paths {
@@ -390,6 +441,12 @@ impl YuiCutApp {
             }
         }
         if self
+            .context_keyframe
+            .is_some_and(|(cid, _)| self.project.find_clip(cid).is_none())
+        {
+            self.context_keyframe = None;
+        }
+        if self
             .preview_text_drag
             .as_ref()
             .is_some_and(|d| self.project.find_clip(d.clip_id).is_none())
@@ -416,7 +473,8 @@ impl YuiCutApp {
             | TimelineDrag::TrimRight { clip_id, .. }
             | TimelineDrag::AdjustVolume { clip_id, .. }
             | TimelineDrag::AdjustFadeIn { clip_id, .. }
-            | TimelineDrag::AdjustFadeOut { clip_id, .. } => Some(clip_id),
+            | TimelineDrag::AdjustFadeOut { clip_id, .. }
+            | TimelineDrag::MoveKeyframe { clip_id, .. } => Some(clip_id),
             _ => None,
         };
         if let Some(dcid) = drag_clip_id {

@@ -7,6 +7,7 @@ pub type TimeUs = i64;
 
 pub const US_PER_SEC: TimeUs = 1_000_000;
 pub const MIN_CLIP_DURATION_US: TimeUs = 100_000; // 0.1s
+pub const KEYFRAME_TIME_TOL_US: TimeUs = 10_000;
 pub const MIN_TRANSITION_DURATION_US: TimeUs = 100_000; // 0.1s
 pub const MAX_TRANSITION_DURATION_US: TimeUs = 3_000_000; // 3.0s
 pub const DEFAULT_TRANSITION_DURATION_US: TimeUs = 500_000; // 0.5s
@@ -95,6 +96,28 @@ fn default_shadow_offset() -> [f32; 2] {
 
 fn default_shadow_color() -> [u8; 4] {
     [0, 0, 0, 180]
+}
+
+fn default_text_anim_in_us() -> TimeUs {
+    350_000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BlurKind {
+    #[default]
+    None,
+    Blur,
+    Pixelate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextAnimation {
+    #[default]
+    None,
+    Fade,
+    SlideUp,
+    SlideDown,
+    Pop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -264,9 +287,17 @@ pub struct TextStyle {
     pub shadow_offset: [f32; 2],
     #[serde(default = "default_shadow_color")]
     pub shadow_color: [u8; 4],
+    #[serde(default)]
+    pub animation_in: TextAnimation,
+    #[serde(default = "default_text_anim_in_us")]
+    pub anim_in_us: TimeUs,
 }
 
 impl TextStyle {
+    pub fn effective_anim_in_us(&self) -> TimeUs {
+        self.anim_in_us.clamp(50_000, 2_000_000)
+    }
+
     pub fn title_center(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -282,6 +313,8 @@ impl TextStyle {
             shadow_enabled: false,
             shadow_offset: default_shadow_offset(),
             shadow_color: default_shadow_color(),
+            animation_in: TextAnimation::None,
+            anim_in_us: default_text_anim_in_us(),
         }
     }
 
@@ -300,6 +333,8 @@ impl TextStyle {
             shadow_enabled: false,
             shadow_offset: default_shadow_offset(),
             shadow_color: default_shadow_color(),
+            animation_in: TextAnimation::None,
+            anim_in_us: default_text_anim_in_us(),
         }
     }
 
@@ -318,6 +353,8 @@ impl TextStyle {
             shadow_enabled: false,
             shadow_offset: default_shadow_offset(),
             shadow_color: default_shadow_color(),
+            animation_in: TextAnimation::None,
+            anim_in_us: default_text_anim_in_us(),
         }
     }
 }
@@ -338,6 +375,391 @@ pub struct ClipTransition {
 pub enum ClipContent {
     Media { asset_id: Uuid },
     Text(TextStyle),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Easing {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+impl Easing {
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseIn => t * t,
+            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::EaseInOut => t * t * (3.0 - 2.0 * t),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KeyframeProperty {
+    PosX,
+    PosY,
+    Scale,
+    Rotation,
+    Opacity,
+    Volume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Keyframe {
+    pub time_us: TimeUs,
+    pub value: f32,
+    #[serde(default)]
+    pub easing: Easing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClipKeyframes {
+    #[serde(default)]
+    pub pos_x: Vec<Keyframe>,
+    #[serde(default)]
+    pub pos_y: Vec<Keyframe>,
+    #[serde(default)]
+    pub scale: Vec<Keyframe>,
+    #[serde(default)]
+    pub rotation: Vec<Keyframe>,
+    #[serde(default)]
+    pub opacity: Vec<Keyframe>,
+    #[serde(default)]
+    pub volume: Vec<Keyframe>,
+}
+
+impl ClipKeyframes {
+    pub const ALL_PROPS: [KeyframeProperty; 6] = [
+        KeyframeProperty::PosX,
+        KeyframeProperty::PosY,
+        KeyframeProperty::Scale,
+        KeyframeProperty::Rotation,
+        KeyframeProperty::Opacity,
+        KeyframeProperty::Volume,
+    ];
+
+    pub fn track(&self, prop: KeyframeProperty) -> &[Keyframe] {
+        match prop {
+            KeyframeProperty::PosX => &self.pos_x,
+            KeyframeProperty::PosY => &self.pos_y,
+            KeyframeProperty::Scale => &self.scale,
+            KeyframeProperty::Rotation => &self.rotation,
+            KeyframeProperty::Opacity => &self.opacity,
+            KeyframeProperty::Volume => &self.volume,
+        }
+    }
+
+    pub fn track_mut(&mut self, prop: KeyframeProperty) -> &mut Vec<Keyframe> {
+        match prop {
+            KeyframeProperty::PosX => &mut self.pos_x,
+            KeyframeProperty::PosY => &mut self.pos_y,
+            KeyframeProperty::Scale => &mut self.scale,
+            KeyframeProperty::Rotation => &mut self.rotation,
+            KeyframeProperty::Opacity => &mut self.opacity,
+            KeyframeProperty::Volume => &mut self.volume,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pos_x.is_empty()
+            && self.pos_y.is_empty()
+            && self.scale.is_empty()
+            && self.rotation.is_empty()
+            && self.opacity.is_empty()
+            && self.volume.is_empty()
+    }
+
+    pub fn has_keyframe_near(
+        &self,
+        prop: KeyframeProperty,
+        time_us: TimeUs,
+        tol_us: TimeUs,
+    ) -> Option<usize> {
+        let tol = tol_us.max(0);
+        let mut best: Option<(TimeUs, usize)> = None;
+        for (i, kf) in self.track(prop).iter().enumerate() {
+            let dist = (kf.time_us - time_us).abs();
+            if dist <= tol && best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    pub fn set_keyframe(
+        &mut self,
+        prop: KeyframeProperty,
+        time_us: TimeUs,
+        value: f32,
+        easing: Easing,
+    ) {
+        let time_us = time_us.max(0);
+        if let Some(idx) = self.has_keyframe_near(prop, time_us, KEYFRAME_TIME_TOL_US) {
+            let kf = &mut self.track_mut(prop)[idx];
+            kf.value = value;
+            kf.easing = easing;
+        } else {
+            let track = self.track_mut(prop);
+            track.push(Keyframe {
+                time_us,
+                value,
+                easing,
+            });
+            track.sort_by_key(|kf| kf.time_us);
+        }
+    }
+
+    pub fn remove_keyframe_near(
+        &mut self,
+        prop: KeyframeProperty,
+        time_us: TimeUs,
+        tol_us: TimeUs,
+    ) -> bool {
+        if let Some(idx) = self.has_keyframe_near(prop, time_us, tol_us) {
+            self.track_mut(prop).remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn evaluate(&self, prop: KeyframeProperty, local_us: TimeUs, fallback: f32) -> f32 {
+        let kfs = self.track(prop);
+        if kfs.is_empty() {
+            return fallback;
+        }
+        if kfs.len() == 1 || local_us <= kfs[0].time_us {
+            return kfs[0].value;
+        }
+        let last = &kfs[kfs.len() - 1];
+        if local_us >= last.time_us {
+            return last.value;
+        }
+        let idx = kfs.partition_point(|kf| kf.time_us <= local_us);
+        let a = &kfs[idx - 1];
+        let b = &kfs[idx];
+        let dt = (b.time_us - a.time_us).max(1) as f32;
+        let t = ((local_us - a.time_us) as f32 / dt).clamp(0.0, 1.0);
+        a.value + (b.value - a.value) * a.easing.apply(t)
+    }
+
+    pub fn all_keyframe_times(&self) -> Vec<TimeUs> {
+        let mut raw: Vec<TimeUs> = Vec::new();
+        for prop in Self::ALL_PROPS {
+            for kf in self.track(prop) {
+                raw.push(kf.time_us);
+            }
+        }
+        raw.sort_unstable();
+        let mut clustered: Vec<TimeUs> = Vec::with_capacity(raw.len());
+        for t in raw {
+            if let Some(&last) = clustered.last() {
+                if (t - last).abs() <= KEYFRAME_TIME_TOL_US {
+                    continue;
+                }
+            }
+            clustered.push(t);
+        }
+        clustered
+    }
+
+    pub fn prev_keyframe_time(&self, prop: KeyframeProperty, local_us: TimeUs) -> Option<TimeUs> {
+        let limit = local_us.saturating_sub(KEYFRAME_TIME_TOL_US);
+        self.track(prop)
+            .iter()
+            .rev()
+            .find(|kf| kf.time_us < limit)
+            .map(|kf| kf.time_us)
+    }
+
+    pub fn next_keyframe_time(&self, prop: KeyframeProperty, local_us: TimeUs) -> Option<TimeUs> {
+        let limit = local_us.saturating_add(KEYFRAME_TIME_TOL_US);
+        self.track(prop)
+            .iter()
+            .find(|kf| kf.time_us > limit)
+            .map(|kf| kf.time_us)
+    }
+
+    pub fn move_keyframes_from_snapshot(
+        orig: &ClipKeyframes,
+        orig_time_us: TimeUs,
+        new_time_us: TimeUs,
+        max_dur_us: TimeUs,
+        tol_us: TimeUs,
+    ) -> ClipKeyframes {
+        let tol = tol_us.max(0);
+        let clamped = new_time_us.clamp(0, max_dur_us.max(0));
+        let mut out = ClipKeyframes::default();
+        for prop in Self::ALL_PROPS {
+            let orig_track = orig.track(prop);
+            let moving_idx = orig.has_keyframe_near(prop, orig_time_us, tol);
+            let mut stationary: Vec<Keyframe> = orig_track
+                .iter()
+                .enumerate()
+                .filter_map(|(i, kf)| (Some(i) != moving_idx).then_some(*kf))
+                .collect();
+            if let Some(idx) = moving_idx {
+                let mut moved_kf = orig_track[idx];
+                stationary.retain(|kf| (kf.time_us - clamped).abs() > tol);
+                moved_kf.time_us = clamped;
+                stationary.push(moved_kf);
+                stationary.sort_by_key(|kf| kf.time_us);
+            }
+            *out.track_mut(prop) = stationary;
+        }
+        out
+    }
+
+    pub fn move_keyframes_at(
+        &mut self,
+        orig_time_us: TimeUs,
+        new_time_us: TimeUs,
+        max_dur_us: TimeUs,
+        tol_us: TimeUs,
+    ) -> bool {
+        let tol = tol_us.max(0);
+        let clamped = new_time_us.clamp(0, max_dur_us.max(0));
+        let mut any_moved = false;
+        for prop in Self::ALL_PROPS {
+            let track = self.track_mut(prop);
+            let mut track_moved = false;
+            for kf in track.iter_mut() {
+                if (kf.time_us - orig_time_us).abs() <= tol {
+                    kf.time_us = clamped;
+                    track_moved = true;
+                }
+            }
+            if track_moved {
+                track.sort_by_key(|kf| kf.time_us);
+                any_moved = true;
+            }
+        }
+        any_moved
+    }
+
+    pub fn remove_all_keyframes_near(&mut self, time_us: TimeUs, tol_us: TimeUs) -> bool {
+        let mut removed = false;
+        for prop in Self::ALL_PROPS {
+            if self.remove_keyframe_near(prop, time_us, tol_us) {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    pub fn set_easing_all_near(
+        &mut self,
+        time_us: TimeUs,
+        tol_us: TimeUs,
+        easing: Easing,
+    ) -> bool {
+        let mut updated = false;
+        for prop in Self::ALL_PROPS {
+            if let Some(idx) = self.has_keyframe_near(prop, time_us, tol_us) {
+                self.track_mut(prop)[idx].easing = easing;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    pub fn easing_any_near(&self, time_us: TimeUs, tol_us: TimeUs) -> Option<Easing> {
+        for prop in Self::ALL_PROPS {
+            if let Some(idx) = self.has_keyframe_near(prop, time_us, tol_us) {
+                return Some(self.track(prop)[idx].easing);
+            }
+        }
+        None
+    }
+
+    pub fn shift_on_left_trim(&mut self, delta_us: TimeUs, new_duration_us: TimeUs) {
+        let max_t = new_duration_us.max(0);
+        let right_cut = delta_us.saturating_add(max_t);
+        for prop in Self::ALL_PROPS {
+            if self.track(prop).is_empty() {
+                continue;
+            }
+            let (start_kf, end_kf) = {
+                let kfs = self.track(prop);
+                let has_before = kfs.iter().any(|k| k.time_us < delta_us);
+                let has_at_start = kfs.iter().any(|k| (k.time_us - delta_us).abs() <= 1);
+                let has_after_end = kfs.iter().any(|k| k.time_us > right_cut);
+                let has_at_end = kfs.iter().any(|k| (k.time_us - right_cut).abs() <= 1);
+
+                let start_kf = if has_before && !has_at_start {
+                    let start_val = self.evaluate(prop, delta_us, 0.0);
+                    let has_after_start = kfs.iter().any(|k| k.time_us > delta_us);
+                    let start_easing = if has_after_start {
+                        kfs.iter()
+                            .rev()
+                            .find(|k| k.time_us < delta_us)
+                            .map(|k| k.easing)
+                            .unwrap_or(Easing::Linear)
+                    } else {
+                        Easing::Linear
+                    };
+                    Some(Keyframe {
+                        time_us: 0,
+                        value: start_val,
+                        easing: start_easing,
+                    })
+                } else {
+                    None
+                };
+
+                let end_kf = if has_after_end && !has_at_end && (max_t > 0 || start_kf.is_none()) {
+                    let end_val = self.evaluate(prop, right_cut, 0.0);
+                    Some(Keyframe {
+                        time_us: max_t,
+                        value: end_val,
+                        easing: Easing::Linear,
+                    })
+                } else {
+                    None
+                };
+
+                (start_kf, end_kf)
+            };
+
+            let track = self.track_mut(prop);
+            for kf in track.iter_mut() {
+                kf.time_us -= delta_us;
+                if kf.time_us == -1 {
+                    kf.time_us = 0;
+                } else if kf.time_us == max_t + 1 {
+                    kf.time_us = max_t;
+                }
+            }
+            track.retain(|kf| kf.time_us >= 0 && kf.time_us <= max_t);
+            if let Some(skf) = start_kf {
+                track.push(skf);
+            }
+            if let Some(ekf) = end_kf {
+                track.push(ekf);
+            }
+            track.sort_by_key(|kf| kf.time_us);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipAttributes {
+    pub transform: ClipTransform,
+    pub color_adjust: ColorAdjust,
+    pub opacity: f32,
+    pub volume: f32,
+    pub audio_denoise: bool,
+    pub audio_normalize: bool,
+    #[serde(default)]
+    pub blur_kind: BlurKind,
+    #[serde(default)]
+    pub blur_strength: f32,
+    #[serde(default)]
+    pub keyframes: ClipKeyframes,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -366,6 +788,12 @@ pub struct Clip {
     pub audio_normalize: bool,
     #[serde(default)]
     pub color_adjust: ColorAdjust,
+    #[serde(default)]
+    pub blur_kind: BlurKind,
+    #[serde(default)]
+    pub blur_strength: f32,
+    #[serde(default)]
+    pub keyframes: ClipKeyframes,
 }
 
 impl Clip {
@@ -388,6 +816,9 @@ impl Clip {
             audio_denoise: false,
             audio_normalize: false,
             color_adjust: ColorAdjust::default(),
+            blur_kind: BlurKind::None,
+            blur_strength: 0.0,
+            keyframes: ClipKeyframes::default(),
         }
     }
 
@@ -415,7 +846,26 @@ impl Clip {
             audio_denoise: false,
             audio_normalize: false,
             color_adjust: ColorAdjust::default(),
+            blur_kind: BlurKind::None,
+            blur_strength: 0.0,
+            keyframes: ClipKeyframes::default(),
         }
+    }
+
+    pub fn effective_blur(&self) -> (BlurKind, f32) {
+        if self.blur_kind == BlurKind::None
+            || !self.blur_strength.is_finite()
+            || self.blur_strength <= 0.01
+        {
+            (BlurKind::None, 0.0)
+        } else {
+            (self.blur_kind, self.blur_strength.clamp(0.0, 1.0))
+        }
+    }
+
+    pub fn blur_cache_key(&self) -> (u8, u16) {
+        let (kind, strength) = self.effective_blur();
+        (kind as u8, (strength * 1000.0).round() as u16)
     }
 
     pub fn effective_speed(&self) -> f32 {
@@ -498,12 +948,56 @@ impl Clip {
             factor = factor.min(Self::vegas_video_fade_curve(remaining as f32 / fo as f32));
         }
 
-        let base_opacity = if self.opacity.is_finite() {
+        let fallback_opacity = if self.opacity.is_finite() {
             self.opacity.clamp(0.0, 1.0)
         } else {
             1.0
         };
+        let base_opacity = self
+            .keyframes
+            .evaluate(KeyframeProperty::Opacity, local, fallback_opacity)
+            .clamp(0.0, 1.0);
         (base_opacity * factor).clamp(0.0, 1.0)
+    }
+
+    pub fn effective_transform_at(&self, timeline_time_us: TimeUs) -> ClipTransform {
+        if self.keyframes.is_empty() {
+            return self.transform;
+        }
+        let local_us =
+            (timeline_time_us - self.timeline_start_us).clamp(0, self.duration_us.max(0));
+        let mut t = self.transform;
+        t.pos_x = self
+            .keyframes
+            .evaluate(KeyframeProperty::PosX, local_us, self.transform.pos_x)
+            .clamp(-1.0, 1.0);
+        t.pos_y = self
+            .keyframes
+            .evaluate(KeyframeProperty::PosY, local_us, self.transform.pos_y)
+            .clamp(-1.0, 1.0);
+        t.scale = self
+            .keyframes
+            .evaluate(KeyframeProperty::Scale, local_us, self.transform.scale)
+            .clamp(0.1, 4.0);
+        t.rotation_deg = self.keyframes.evaluate(
+            KeyframeProperty::Rotation,
+            local_us,
+            self.transform.rotation_deg,
+        );
+        t
+    }
+
+    pub fn effective_volume_at(&self, timeline_time_us: TimeUs) -> f32 {
+        let local_us =
+            (timeline_time_us - self.timeline_start_us).clamp(0, self.duration_us.max(0));
+        let fallback = if self.volume.is_finite() {
+            self.volume
+        } else {
+            1.0
+        };
+        self.keyframes
+            .evaluate(KeyframeProperty::Volume, local_us, fallback)
+            .clamp(0.0, 2.0)
     }
 
     pub fn is_text(&self) -> bool {
@@ -515,6 +1009,32 @@ impl Clip {
             ClipContent::Media { asset_id } => Some(asset_id),
             ClipContent::Text(_) => None,
         }
+    }
+
+    pub fn extract_attributes(&self) -> ClipAttributes {
+        ClipAttributes {
+            transform: self.transform,
+            color_adjust: self.color_adjust,
+            opacity: self.opacity,
+            volume: self.volume,
+            audio_denoise: self.audio_denoise,
+            audio_normalize: self.audio_normalize,
+            blur_kind: self.blur_kind,
+            blur_strength: self.blur_strength,
+            keyframes: self.keyframes.clone(),
+        }
+    }
+
+    pub fn apply_attributes(&mut self, attrs: &ClipAttributes) {
+        self.transform = attrs.transform;
+        self.color_adjust = attrs.color_adjust;
+        self.opacity = attrs.opacity;
+        self.volume = attrs.volume;
+        self.audio_denoise = attrs.audio_denoise;
+        self.audio_normalize = attrs.audio_normalize;
+        self.blur_kind = attrs.blur_kind;
+        self.blur_strength = attrs.blur_strength;
+        self.keyframes = attrs.keyframes.clone();
     }
 }
 
@@ -534,6 +1054,8 @@ pub struct Track {
     pub hidden: bool,
     pub locked: bool,
     #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
     pub collapsed: bool,
     #[serde(default)]
     pub custom_height: Option<f32>,
@@ -549,6 +1071,7 @@ impl Track {
             muted: false,
             hidden: false,
             locked: false,
+            solo: false,
             collapsed: false,
             custom_height: None,
             clips: Vec::new(),
@@ -669,6 +1192,39 @@ impl Project {
         match kind {
             TrackKind::Video => self.tracks.iter().rposition(|t| t.kind == TrackKind::Video),
             _ => self.tracks.iter().position(|t| t.kind == kind),
+        }
+    }
+
+    pub fn is_track_visually_active(&self, track_idx: usize) -> bool {
+        let Some(track) = self.tracks.get(track_idx) else {
+            return false;
+        };
+        if track.kind == TrackKind::Audio || track.hidden {
+            return false;
+        }
+        let any_solo_same_kind = self.tracks.iter().any(|t| t.kind == track.kind && t.solo);
+        if any_solo_same_kind {
+            track.solo
+        } else {
+            true
+        }
+    }
+
+    pub fn is_track_audible(&self, track_idx: usize) -> bool {
+        let Some(track) = self.tracks.get(track_idx) else {
+            return false;
+        };
+        if !matches!(track.kind, TrackKind::Video | TrackKind::Audio) || track.muted {
+            return false;
+        }
+        let any_audio_solo = self
+            .tracks
+            .iter()
+            .any(|t| matches!(t.kind, TrackKind::Video | TrackKind::Audio) && t.solo);
+        if any_audio_solo {
+            track.solo
+        } else {
+            true
         }
     }
 
@@ -994,5 +1550,344 @@ mod tests {
             ..ClipTransform::default()
         };
         assert_eq!(out_of_range.clamped_crop(), (0.0, 0.45, 0.2, 0.45));
+    }
+
+    #[test]
+    fn test_blur_and_text_animation_serde_backward_compat() {
+        let clip_id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{
+                "id": "{clip_id}",
+                "label": "Legacy Text",
+                "content": {{
+                    "Text": {{
+                        "text": "Hello",
+                        "font_size": 48.0,
+                        "color": [255, 255, 255, 255],
+                        "bg_enabled": false,
+                        "bg_color": [0, 0, 0, 160],
+                        "pos_x": 0.5,
+                        "pos_y": 0.5
+                    }}
+                }},
+                "timeline_start_us": 0,
+                "source_in_us": 0,
+                "duration_us": 2000000,
+                "volume": 1.0,
+                "opacity": 1.0,
+                "fade_in_us": 0,
+                "fade_out_us": 0
+            }}"#
+        );
+
+        let decoded: Clip = serde_json::from_str(&legacy_json).expect("legacy clip must decode");
+        assert_eq!(decoded.blur_kind, BlurKind::None);
+        assert_eq!(decoded.blur_strength, 0.0);
+
+        let ClipContent::Text(st) = &decoded.content else {
+            panic!("expected Text clip");
+        };
+        assert_eq!(st.animation_in, TextAnimation::None);
+        assert_eq!(st.anim_in_us, 350_000);
+
+        let mut custom = decoded.clone();
+        custom.blur_kind = BlurKind::Pixelate;
+        custom.blur_strength = 0.65;
+        if let ClipContent::Text(ref mut s) = custom.content {
+            s.animation_in = TextAnimation::SlideUp;
+            s.anim_in_us = 600_000;
+        }
+        let json = serde_json::to_string(&custom).expect("serialize custom clip");
+        let rt: Clip = serde_json::from_str(&json).expect("deserialize custom clip");
+        assert_eq!(rt, custom);
+    }
+
+    #[test]
+    fn test_clip_effective_blur_and_cache_key() {
+        let mut clip = Clip::new_text("T", TextStyle::title_center("T"), 0, 1_000_000);
+
+        // Default None
+        assert_eq!(clip.effective_blur(), (BlurKind::None, 0.0));
+        assert_eq!(clip.blur_cache_key(), (0, 0));
+
+        // Strength <= 0.01 treated as None
+        clip.blur_kind = BlurKind::Blur;
+        clip.blur_strength = 0.01;
+        assert_eq!(clip.effective_blur(), (BlurKind::None, 0.0));
+        assert_eq!(clip.blur_cache_key(), (0, 0));
+
+        // NaN treated as None
+        clip.blur_strength = f32::NAN;
+        assert_eq!(clip.effective_blur(), (BlurKind::None, 0.0));
+        assert_eq!(clip.blur_cache_key(), (0, 0));
+
+        // Clamping > 1.0
+        clip.blur_kind = BlurKind::Blur;
+        clip.blur_strength = 2.5;
+        assert_eq!(clip.effective_blur(), (BlurKind::Blur, 1.0));
+        assert_eq!(clip.blur_cache_key(), (BlurKind::Blur as u8, 1000));
+
+        // Valid Pixelate
+        clip.blur_kind = BlurKind::Pixelate;
+        clip.blur_strength = 0.425;
+        assert_eq!(clip.effective_blur(), (BlurKind::Pixelate, 0.425));
+        assert_eq!(clip.blur_cache_key(), (BlurKind::Pixelate as u8, 425));
+    }
+
+    #[test]
+    fn test_text_style_effective_anim_in_us() {
+        let mut style = TextStyle::title_center("Title");
+        assert_eq!(style.effective_anim_in_us(), 350_000);
+
+        style.anim_in_us = 0;
+        assert_eq!(style.effective_anim_in_us(), 50_000);
+
+        style.anim_in_us = -100_000;
+        assert_eq!(style.effective_anim_in_us(), 50_000);
+
+        style.anim_in_us = 5_000_000;
+        assert_eq!(style.effective_anim_in_us(), 2_000_000);
+
+        style.anim_in_us = 750_000;
+        assert_eq!(style.effective_anim_in_us(), 750_000);
+    }
+
+    #[test]
+    fn test_clip_attributes_copy_blur() {
+        let mut src = Clip::new_text("Src", TextStyle::lower_third("A"), 0, 1_000_000);
+        src.blur_kind = BlurKind::Blur;
+        src.blur_strength = 0.75;
+
+        let attrs = src.extract_attributes();
+        assert_eq!(attrs.blur_kind, BlurKind::Blur);
+        assert_eq!(attrs.blur_strength, 0.75);
+
+        let mut dst = Clip::new_text("Dst", TextStyle::top_badge("B"), 0, 1_000_000);
+        assert_eq!(dst.blur_kind, BlurKind::None);
+        assert_eq!(dst.blur_strength, 0.0);
+
+        dst.apply_attributes(&attrs);
+        assert_eq!(dst.blur_kind, BlurKind::Blur);
+        assert_eq!(dst.blur_strength, 0.75);
+    }
+
+    #[test]
+    fn test_easing_and_keyframes_evaluate() {
+        // Easing::apply curves at t = 0.0, 0.25, 0.5, 0.75, 1.0 and clamped out-of-range
+        assert_eq!(Easing::Linear.apply(-0.5), 0.0);
+        assert_eq!(Easing::Linear.apply(1.5), 1.0);
+        assert!((Easing::Linear.apply(0.25) - 0.25).abs() < 1e-6);
+        assert!((Easing::EaseIn.apply(0.5) - 0.25).abs() < 1e-6);
+        assert!((Easing::EaseOut.apply(0.5) - 0.75).abs() < 1e-6);
+        assert!((Easing::EaseInOut.apply(0.5) - 0.5).abs() < 1e-6);
+        assert!((Easing::EaseInOut.apply(0.25) - 0.15625).abs() < 1e-6);
+
+        let mut kfs = ClipKeyframes::default();
+        assert!(kfs.is_empty());
+        // Empty fallback
+        assert_eq!(kfs.evaluate(KeyframeProperty::PosX, 500_000, 0.42), 0.42);
+
+        // Single keyframe
+        kfs.set_keyframe(KeyframeProperty::PosX, 1_000_000, 0.2, Easing::Linear);
+        assert!(!kfs.is_empty());
+        assert_eq!(kfs.evaluate(KeyframeProperty::PosX, 0, 0.99), 0.2);
+        assert_eq!(kfs.evaluate(KeyframeProperty::PosX, 2_000_000, 0.99), 0.2);
+
+        // Multi-keyframe with Linear, EaseIn, EaseOut, EaseInOut
+        kfs.set_keyframe(KeyframeProperty::PosX, 2_000_000, 1.0, Easing::EaseIn);
+        kfs.set_keyframe(KeyframeProperty::PosX, 3_000_000, 0.0, Easing::EaseOut);
+        kfs.set_keyframe(KeyframeProperty::PosX, 4_000_000, 1.0, Easing::EaseInOut);
+        kfs.set_keyframe(KeyframeProperty::PosX, 5_000_000, 0.0, Easing::Linear);
+
+        // Before first & after last
+        assert!((kfs.evaluate(KeyframeProperty::PosX, 500_000, 0.0) - 0.2).abs() < 1e-6);
+        assert!((kfs.evaluate(KeyframeProperty::PosX, 6_000_000, 0.0) - 0.0).abs() < 1e-6);
+
+        // Segment 0->1: Linear 0.2 -> 1.0 at midpoint 1.5s = 0.6
+        assert!((kfs.evaluate(KeyframeProperty::PosX, 1_500_000, 0.0) - 0.6).abs() < 1e-5);
+        // Segment 1->2: EaseIn 1.0 -> 0.0 at midpoint 2.5s = 1.0 + (-1.0) * 0.25 = 0.75
+        assert!((kfs.evaluate(KeyframeProperty::PosX, 2_500_000, 0.0) - 0.75).abs() < 1e-5);
+        // Segment 2->3: EaseOut 0.0 -> 1.0 at midpoint 3.5s = 0.75
+        assert!((kfs.evaluate(KeyframeProperty::PosX, 3_500_000, 0.0) - 0.75).abs() < 1e-5);
+        // Segment 3->4: EaseInOut 1.0 -> 0.0 at 4.25s (t=0.25, ease=0.15625) = 0.84375
+        assert!((kfs.evaluate(KeyframeProperty::PosX, 4_250_000, 0.0) - 0.84375).abs() < 1e-5);
+
+        // Navigation & clustering helpers
+        kfs.set_keyframe(KeyframeProperty::PosY, 1_005_000, -0.5, Easing::Linear);
+        let times = kfs.all_keyframe_times();
+        assert_eq!(times.len(), 5); // 1_005_000 clustered with 1_000_000
+        assert_eq!(
+            kfs.prev_keyframe_time(KeyframeProperty::PosX, 2_000_000),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            kfs.next_keyframe_time(KeyframeProperty::PosX, 2_000_000),
+            Some(3_000_000)
+        );
+    }
+
+    #[test]
+    fn test_clip_and_attributes_keyframes_serde_backward_compat() {
+        let clip_id = Uuid::new_v4();
+        let asset_id = Uuid::new_v4();
+        let legacy_clip_json = format!(
+            r#"{{
+                "id": "{clip_id}",
+                "label": "Legacy Video",
+                "content": {{ "Media": {{ "asset_id": "{asset_id}" }} }},
+                "timeline_start_us": 0,
+                "source_in_us": 0,
+                "duration_us": 2000000,
+                "volume": 1.0,
+                "opacity": 1.0,
+                "fade_in_us": 0,
+                "fade_out_us": 0
+            }}"#
+        );
+        let decoded_clip: Clip =
+            serde_json::from_str(&legacy_clip_json).expect("legacy clip without keyframes");
+        assert!(decoded_clip.keyframes.is_empty());
+
+        let legacy_attrs_json = r#"{
+            "transform": { "scale": 1.0, "pos_x": 0.0, "pos_y": 0.0, "rotation_deg": 0.0, "flip_h": false, "flip_v": false },
+            "color_adjust": { "brightness": 0.0, "contrast": 1.0, "saturation": 1.0 },
+            "opacity": 0.9,
+            "volume": 0.8,
+            "audio_denoise": false,
+            "audio_normalize": false
+        }"#;
+        let decoded_attrs: ClipAttributes =
+            serde_json::from_str(legacy_attrs_json).expect("legacy attrs without keyframes");
+        assert!(decoded_attrs.keyframes.is_empty());
+
+        // Round-trip clip & attributes with keyframes
+        let mut custom = decoded_clip;
+        custom
+            .keyframes
+            .set_keyframe(KeyframeProperty::Scale, 0, 1.0, Easing::EaseInOut);
+        custom
+            .keyframes
+            .set_keyframe(KeyframeProperty::Scale, 1_000_000, 1.5, Easing::Linear);
+        let attrs = custom.extract_attributes();
+        assert_eq!(attrs.keyframes, custom.keyframes);
+
+        let rt_clip: Clip =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(rt_clip, custom);
+        let rt_attrs: ClipAttributes =
+            serde_json::from_str(&serde_json::to_string(&attrs).unwrap()).unwrap();
+        assert_eq!(rt_attrs, attrs);
+    }
+
+    #[test]
+    fn test_clip_effective_transform_opacity_and_volume_at() {
+        let mut clip = Clip::new_text("Anim", TextStyle::title_center("A"), 1_000_000, 4_000_000);
+        clip.transform.flip_h = true;
+        clip.fade_in_us = 1_000_000;
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::PosX, 0, -0.5, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::PosX, 2_000_000, 0.5, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::PosY, 0, 0.0, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::PosY, 2_000_000, 1.5, Easing::Linear); // clamps to 1.0
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Scale, 0, 1.0, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Scale, 2_000_000, 2.0, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Rotation, 0, 0.0, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Rotation, 2_000_000, 90.0, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Opacity, 0, 0.8, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Opacity, 2_000_000, 0.4, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Volume, 0, 0.5, Easing::Linear);
+        clip.keyframes
+            .set_keyframe(KeyframeProperty::Volume, 2_000_000, 1.5, Easing::Linear);
+
+        // At timeline 2.0s (local 1.0s = midpoint of 0..2s)
+        let t_mid = clip.effective_transform_at(2_000_000);
+        assert!(t_mid.flip_h);
+        assert!((t_mid.pos_x - 0.0).abs() < 1e-5);
+        assert!((t_mid.pos_y - 0.75).abs() < 1e-5);
+        assert!((t_mid.scale - 1.5).abs() < 1e-5);
+        assert!((t_mid.rotation_deg - 45.0).abs() < 1e-5);
+
+        // Clamping check at timeline 3.0s (local 2.0s): pos_y = 1.5 -> clamped to 1.0
+        let t_end = clip.effective_transform_at(3_000_000);
+        assert!((t_end.pos_y - 1.0).abs() < 1e-5);
+
+        // Opacity combined with fade_in_us (1.0s):
+        // At timeline 1.5s (local 0.5s): fade factor = vegas_video_fade_curve(0.5) = 0.5
+        // Keyframed opacity at local 0.5s = 0.8 + (0.4 - 0.8) * 0.25 = 0.7
+        // Effective = 0.7 * 0.5 = 0.35
+        let op_fade = clip.effective_opacity_at(1_500_000);
+        assert!((op_fade - 0.35).abs() < 1e-5);
+
+        // After fade-in at timeline 2.0s (local 1.0s): keyframed opacity = 0.6
+        let op_mid = clip.effective_opacity_at(2_000_000);
+        assert!((op_mid - 0.6).abs() < 1e-5);
+
+        // Volume at timeline 2.0s (local 1.0s): 1.0
+        assert!((clip.effective_volume_at(2_000_000) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_move_keyframes_from_snapshot_no_weld_and_clean_replace() {
+        let mut orig = ClipKeyframes::default();
+        orig.set_keyframe(KeyframeProperty::PosX, 1_000_000, 0.1, Easing::Linear);
+        orig.set_keyframe(KeyframeProperty::PosX, 2_000_000, 0.5, Easing::EaseIn);
+        orig.set_keyframe(KeyframeProperty::PosX, 3_000_000, 0.9, Easing::EaseOut);
+
+        // Drag keyframe at 1s past keyframe at 2s to 2.5s (computing from snapshot)
+        let dragged_past = ClipKeyframes::move_keyframes_from_snapshot(
+            &orig,
+            1_000_000,
+            2_500_000,
+            5_000_000,
+            KEYFRAME_TIME_TOL_US,
+        );
+        let px = dragged_past.track(KeyframeProperty::PosX);
+        assert_eq!(px.len(), 3);
+        assert_eq!(px[0].time_us, 2_000_000);
+        assert!((px[0].value - 0.5).abs() < 1e-6);
+        assert_eq!(px[1].time_us, 2_500_000);
+        assert!((px[1].value - 0.1).abs() < 1e-6);
+        assert_eq!(px[2].time_us, 3_000_000);
+        assert!((px[2].value - 0.9).abs() < 1e-6);
+
+        // Drop keyframe from 1s directly onto existing keyframe at 2s -> cleanly replaces without duplicate
+        let dropped_on = ClipKeyframes::move_keyframes_from_snapshot(
+            &orig,
+            1_000_000,
+            2_005_000,
+            5_000_000,
+            KEYFRAME_TIME_TOL_US,
+        );
+        let px2 = dropped_on.track(KeyframeProperty::PosX);
+        assert_eq!(px2.len(), 2);
+        assert_eq!(px2[0].time_us, 2_005_000);
+        assert!((px2[0].value - 0.1).abs() < 1e-6);
+        assert_eq!(px2[1].time_us, 3_000_000);
+        assert!((px2[1].value - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_shift_on_left_trim_past_all_keyframes_preserves_held_value() {
+        let mut kfs = ClipKeyframes::default();
+        kfs.set_keyframe(KeyframeProperty::Opacity, 500_000, 0.2, Easing::EaseIn);
+        kfs.set_keyframe(KeyframeProperty::Opacity, 1_500_000, 0.75, Easing::EaseOut);
+
+        // Trim left by 2.0s (past all keyframes), remaining duration 2.0s
+        kfs.shift_on_left_trim(2_000_000, 2_000_000);
+        let op = kfs.track(KeyframeProperty::Opacity);
+        assert_eq!(op.len(), 1);
+        assert_eq!(op[0].time_us, 0);
+        assert!((op[0].value - 0.75).abs() < 1e-6);
+        assert_eq!(op[0].easing, Easing::Linear);
     }
 }

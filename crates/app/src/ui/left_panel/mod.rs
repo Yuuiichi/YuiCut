@@ -14,7 +14,7 @@ pub fn show_left_panel(app: &mut YuiCutApp, ctx: &Context) {
     SidePanel::left("yuicut_left_panel")
         .resizable(true)
         .default_width(340.0)
-        .min_width(270.0)
+        .min_width(304.0)
         .max_width(520.0)
         .frame(
             Frame::NONE
@@ -32,7 +32,7 @@ pub fn show_left_panel(app: &mut YuiCutApp, ctx: &Context) {
 
             // Top Tabs with vector icons + filled active style
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if filmora_tab_button(
                     ui,
                     Icon::Folder,

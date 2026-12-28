@@ -1,7 +1,7 @@
 use crate::state::YuiCutApp;
 use egui::{Pos2, Rect, Vec2};
 use yuicut_core::*;
-pub(super) const HEADER_WIDTH: f32 = 196.0;
+pub(super) const HEADER_WIDTH: f32 = 218.0;
 pub(super) const TRACK_GRIP_WIDTH: f32 = 16.0;
 pub(super) const RULER_HEIGHT: f32 = 26.0;
 pub(super) const TRIM_HANDLE_PX: f32 = 8.0;
@@ -118,7 +118,7 @@ pub(super) fn track_y_range(tracks: &[Track], target_ti: usize, base_y: f32) -> 
     (y, y)
 }
 
-pub(super) fn y_to_track_index(tracks: &[Track], y: f32, base_y: f32) -> Option<usize> {
+pub(crate) fn y_to_track_index(tracks: &[Track], y: f32, base_y: f32) -> Option<usize> {
     if y < base_y {
         return None;
     }
@@ -274,6 +274,43 @@ pub(super) fn y_to_volume(y: f32, wave_rect: Rect) -> f32 {
     } else {
         raw.clamp(0.0, 2.0)
     }
+}
+
+pub(super) fn hit_test_keyframe(
+    app: &YuiCutApp,
+    pos: Pos2,
+    tracks_rect: Rect,
+    base_y: f32,
+    time_to_x: impl Fn(TimeUs) -> f32,
+) -> Option<(uuid::Uuid, TimeUs)> {
+    if !tracks_rect.contains(pos) {
+        return None;
+    }
+    let ti = y_to_track_index(&app.project.tracks, pos.y, base_y)?;
+    let track = &app.project.tracks[ti];
+    if track.collapsed {
+        return None;
+    }
+    let (y0, y1) = track_y_range(&app.project.tracks, ti, base_y);
+    for clip in track.clips.iter().rev() {
+        if clip.keyframes.is_empty() {
+            continue;
+        }
+        let x0 = time_to_x(clip.timeline_start_us);
+        let x1 = time_to_x(clip.timeline_end_us()).max(x0 + 6.0);
+        let clip_rect = Rect::from_min_max(Pos2::new(x0, y0 + 3.0), Pos2::new(x1, y1 - 3.0));
+        let ky = clip_rect.bottom() - 8.0;
+        for kf_t in clip.keyframes.all_keyframe_times() {
+            let kx = time_to_x(clip.timeline_start_us + kf_t);
+            if kx < clip_rect.left() || kx > clip_rect.right() {
+                continue;
+            }
+            if (pos - Pos2::new(kx, ky)).length() <= 7.0 {
+                return Some((clip.id, kf_t));
+            }
+        }
+    }
+    None
 }
 
 pub(super) enum HitKind {

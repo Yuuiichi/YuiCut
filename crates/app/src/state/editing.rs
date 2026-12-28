@@ -460,6 +460,12 @@ impl YuiCutApp {
                 self.context_clip_id = None;
             }
         }
+        if self
+            .context_keyframe
+            .is_some_and(|(cid, _)| self.project.find_clip(cid).is_none())
+        {
+            self.context_keyframe = None;
+        }
         if let Some(mid) = self.context_marker_id {
             if !self.project.markers.iter().any(|m| m.id == mid) {
                 self.context_marker_id = None;
@@ -504,7 +510,8 @@ impl YuiCutApp {
             | TimelineDrag::TrimRight { clip_id, .. }
             | TimelineDrag::AdjustVolume { clip_id, .. }
             | TimelineDrag::AdjustFadeIn { clip_id, .. }
-            | TimelineDrag::AdjustFadeOut { clip_id, .. } => {
+            | TimelineDrag::AdjustFadeOut { clip_id, .. }
+            | TimelineDrag::MoveKeyframe { clip_id, .. } => {
                 self.project.find_clip(clip_id).is_none()
             }
             TimelineDrag::ResizeTrack { track_idx, .. }
@@ -741,6 +748,9 @@ impl YuiCutApp {
                     if self.context_clip_id == Some(clip_id) {
                         self.context_clip_id = None;
                     }
+                    if self.context_keyframe.is_some_and(|(cid, _)| cid == clip_id) {
+                        self.context_keyframe = None;
+                    }
                     if self
                         .preview_text_drag
                         .as_ref()
@@ -844,6 +854,12 @@ impl YuiCutApp {
                     }
                 }
                 if self
+                    .context_keyframe
+                    .is_some_and(|(cid, _)| self.project.find_clip(cid).is_none())
+                {
+                    self.context_keyframe = None;
+                }
+                if self
                     .preview_text_drag
                     .as_ref()
                     .is_some_and(|d| self.project.find_clip(d.clip_id).is_none())
@@ -870,7 +886,8 @@ impl YuiCutApp {
                     | TimelineDrag::TrimRight { clip_id, .. }
                     | TimelineDrag::AdjustVolume { clip_id, .. }
                     | TimelineDrag::AdjustFadeIn { clip_id, .. }
-                    | TimelineDrag::AdjustFadeOut { clip_id, .. } => {
+                    | TimelineDrag::AdjustFadeOut { clip_id, .. }
+                    | TimelineDrag::MoveKeyframe { clip_id, .. } => {
                         self.project.find_clip(clip_id).is_none()
                     }
                     TimelineDrag::ResizeTrack { track_idx, .. }
@@ -1264,5 +1281,378 @@ impl YuiCutApp {
         self.mark_dirty();
 
         Ok(new_clip_id)
+    }
+
+    pub fn ripple_delete_selected_clips(&mut self) {
+        let mut ids: Vec<Uuid> = if !self.selected_clip_ids.is_empty() {
+            self.selected_clip_ids.clone()
+        } else if let Some(id) = self.selected_clip_id {
+            vec![id]
+        } else {
+            return;
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.project.clone();
+        let deleted = yuicut_core::ops::ripple_delete_clips(&mut self.project, &ids);
+        if deleted > 0 {
+            self.history.push(before);
+            self.mark_dirty();
+            self.clear_clip_selection();
+            if self
+                .context_clip_id
+                .is_some_and(|cid| self.project.find_clip(cid).is_none())
+            {
+                self.context_clip_id = None;
+            }
+            if self
+                .context_keyframe
+                .is_some_and(|(cid, _)| self.project.find_clip(cid).is_none())
+            {
+                self.context_keyframe = None;
+            }
+            if self
+                .preview_text_drag
+                .as_ref()
+                .is_some_and(|d| self.project.find_clip(d.clip_id).is_none())
+            {
+                self.preview_text_drag = None;
+            }
+            if self
+                .preview_clip_drag
+                .as_ref()
+                .is_some_and(|d| self.project.find_clip(d.clip_id).is_none())
+            {
+                self.preview_clip_drag = None;
+            }
+            if self
+                .editing_preview_text
+                .as_ref()
+                .is_some_and(|e| self.project.find_clip(e.clip_id).is_none())
+            {
+                self.editing_preview_text = None;
+            }
+            self.sync_project_specs_from_timeline();
+            self.restart_audio_from_playhead();
+        }
+    }
+
+    pub fn close_gap_at(&mut self, track_idx: usize, time_us: TimeUs) {
+        let before = self.project.clone();
+        if let Ok(shift) = yuicut_core::ops::close_gap_at(&mut self.project, track_idx, time_us) {
+            if shift > 0 {
+                self.history.push(before);
+                self.mark_dirty();
+                self.restart_audio_from_playhead();
+            }
+        }
+    }
+
+    fn target_clip_under_playhead(&self) -> Option<Uuid> {
+        let playhead = self.playhead_us;
+        let matches_playhead = |cid: Uuid| -> Option<Uuid> {
+            self.project.find_clip(cid).and_then(|(ti, clip)| {
+                (!self.project.tracks[ti].locked
+                    && clip.timeline_start_us < playhead
+                    && playhead < clip.timeline_end_us())
+                .then_some(cid)
+            })
+        };
+        if let Some(sel) = self.selected_clip_id {
+            if let Some(id) = matches_playhead(sel) {
+                return Some(id);
+            }
+        }
+        for &cid in &self.selected_clip_ids {
+            if let Some(id) = matches_playhead(cid) {
+                return Some(id);
+            }
+        }
+        self.project
+            .tracks
+            .iter()
+            .filter(|t| !t.locked)
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.timeline_start_us < playhead && playhead < c.timeline_end_us())
+            .map(|c| c.id)
+    }
+
+    pub fn trim_start_at_playhead_q(&mut self) {
+        let Some(clip_id) = self.target_clip_under_playhead() else {
+            return;
+        };
+        let before = self.project.clone();
+        if let Ok(delta) =
+            yuicut_core::ops::trim_clip_start_to_playhead(&mut self.project, clip_id, self.playhead_us, true)
+        {
+            if delta > 0 {
+                self.history.push(before);
+                self.mark_dirty();
+                self.playhead_us = self.playhead_us.saturating_sub(delta);
+                self.sync_project_specs_from_timeline();
+                self.restart_audio_from_playhead();
+            }
+        }
+    }
+
+    pub fn trim_end_at_playhead_w(&mut self) {
+        let Some(clip_id) = self.target_clip_under_playhead() else {
+            return;
+        };
+        let before = self.project.clone();
+        if let Ok(delta) =
+            yuicut_core::ops::trim_clip_end_to_playhead(&mut self.project, clip_id, self.playhead_us, true)
+        {
+            if delta > 0 {
+                self.history.push(before);
+                self.mark_dirty();
+                self.sync_project_specs_from_timeline();
+                self.restart_audio_from_playhead();
+            }
+        }
+    }
+
+    pub fn jump_to_adjacent_edit_point(&mut self, forward: bool) {
+        self.stop_playback();
+        if let Some(target) =
+            yuicut_core::ops::adjacent_edit_point(&self.project, self.playhead_us, forward)
+        {
+            self.playhead_us = target;
+            self.egui_ctx.request_repaint();
+        }
+    }
+
+    pub fn copy_clip_attributes(&mut self) {
+        let Some(cid) = self.selected_clip_id else {
+            return;
+        };
+        if let Some((_, clip)) = self.project.find_clip(cid) {
+            self.clipboard_attributes = Some(clip.extract_attributes());
+        }
+    }
+
+    pub fn paste_clip_attributes(&mut self) {
+        let Some(attrs) = self.clipboard_attributes.clone() else {
+            return;
+        };
+        let ids: Vec<Uuid> = if !self.selected_clip_ids.is_empty() {
+            self.selected_clip_ids.clone()
+        } else if let Some(id) = self.selected_clip_id {
+            vec![id]
+        } else {
+            return;
+        };
+        let before = self.project.clone();
+        let mut changed = false;
+        for cid in ids {
+            let unlocked = self
+                .project
+                .find_clip(cid)
+                .is_some_and(|(ti, _)| !self.project.tracks[ti].locked);
+            if unlocked {
+                if let Some((_, clip)) = self.project.find_clip_mut(cid) {
+                    clip.apply_attributes(&attrs);
+                    changed = true;
+                }
+            }
+        }
+        if changed && self.project != before {
+            self.history.push(before);
+            self.mark_dirty();
+            self.restart_audio_from_playhead();
+        }
+    }
+
+    pub fn is_whisper_running(&self) -> bool {
+        self.whisper_running
+    }
+
+    pub fn cancel_whisper_subtitles(&mut self) {
+        if let Some(cancel) = self.whisper_cancel.take() {
+            cancel.cancel();
+        }
+        self.whisper_rx = None;
+        self.whisper_running = false;
+        self.whisper_status = None;
+    }
+
+    pub fn clip_has_transcribable_audio(&self, clip_id: Uuid) -> bool {
+        let Some((track_idx, clip)) = self.project.find_clip(clip_id) else {
+            return false;
+        };
+        let track = &self.project.tracks[track_idx];
+        let Some(asset_id) = clip.asset_id() else {
+            return false;
+        };
+        if self.is_asset_missing(asset_id) {
+            return false;
+        }
+        let Some(asset) = self.project.find_asset(asset_id) else {
+            return false;
+        };
+        asset.has_audio && !(track.kind == TrackKind::Video && clip.audio_detached)
+    }
+
+    pub fn find_default_whisper_clip_id(&self) -> Option<Uuid> {
+        if let Some(sel) = self.selected_clip_id {
+            if self.clip_has_transcribable_audio(sel) {
+                return Some(sel);
+            }
+        }
+        for track in self.project.tracks.iter().filter(|t| !t.locked) {
+            for clip in &track.clips {
+                if self.clip_has_transcribable_audio(clip.id) {
+                    return Some(clip.id);
+                }
+            }
+        }
+        for track in &self.project.tracks {
+            for clip in &track.clips {
+                if self.clip_has_transcribable_audio(clip.id) {
+                    return Some(clip.id);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn generate_subtitles_for_clip(&mut self, clip_id: Uuid) {
+        if self.whisper_running {
+            return;
+        }
+
+        let Some((track_idx, clip)) = self.project.find_clip(clip_id) else {
+            self.whisper_status = Some(self.t().whisper_err_no_audio.to_string());
+            return;
+        };
+        let track = &self.project.tracks[track_idx];
+        let Some(asset_id) = clip.asset_id() else {
+            self.whisper_status = Some(self.t().whisper_err_no_audio.to_string());
+            return;
+        };
+        if self.is_asset_missing(asset_id) {
+            self.whisper_status = Some(self.t().whisper_err_no_audio.to_string());
+            return;
+        }
+        let Some(asset) = self.project.find_asset(asset_id) else {
+            self.whisper_status = Some(self.t().whisper_err_no_audio.to_string());
+            return;
+        };
+        if !asset.has_audio || (track.kind == TrackKind::Video && clip.audio_detached) {
+            self.whisper_status = Some(self.t().whisper_err_no_audio.to_string());
+            return;
+        }
+
+        let cli_path = self
+            .prefs
+            .whisper_cli_path
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(yuicut_media::discover_whisper_cli);
+        let model_path = self
+            .prefs
+            .whisper_model_path
+            .clone()
+            .filter(|p| p.is_file());
+
+        let (Some(cli_path), Some(model_path)) = (cli_path, model_path) else {
+            self.whisper_status = Some(self.t().whisper_err_missing_config.to_string());
+            self.preferences_modal_open = true;
+            return;
+        };
+
+        let clip_start_us = clip.timeline_start_us;
+        let clip_dur_us = clip.duration_us;
+        let speed = clip.effective_speed();
+        let source_in_us = clip.source_in_us;
+        let src_dur_us = ((clip_dur_us as f64) * (speed as f64)).round() as TimeUs;
+        let input_path = asset.path.clone();
+
+        self.finish_startup_probe_blocking();
+        if !self.ffmpeg_ready {
+            self.whisper_status = Some(self.t().export_err_no_ffmpeg.to_string());
+            return;
+        }
+        let ffmpeg_path = self.backend.ffmpeg_path.clone();
+
+        let job_id = Uuid::new_v4();
+        let cache_dir = crate::state::persistence::default_media_cache_dir();
+        let wav_path = cache_dir.join(format!("whisper_tmp_{job_id}.wav"));
+        let out_prefix = cache_dir.join(format!("whisper_tmp_{job_id}"));
+
+        let config = yuicut_media::WhisperConfig {
+            cli_path,
+            model_path,
+            language: self.prefs.whisper_language.clone(),
+        };
+
+        let cancel = ExportCancelHandle::new();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let project_gen = self.project_gen;
+        let ctx = self.egui_ctx.clone();
+
+        self.whisper_rx = Some(rx);
+        self.whisper_cancel = Some(cancel.clone());
+        self.whisper_running = true;
+        self.whisper_status = Some(self.t().whisper_status_running.to_string());
+
+        let _ = thread::Builder::new()
+            .name("yuicut-whisper".into())
+            .spawn(move || {
+                let event = match yuicut_media::extract_audio_16k_wav(
+                    &ffmpeg_path,
+                    &input_path,
+                    source_in_us,
+                    src_dur_us,
+                    &wav_path,
+                    &cancel,
+                ) {
+                    Ok(()) => match yuicut_media::run_whisper_to_srt(
+                        &config,
+                        &wav_path,
+                        &out_prefix,
+                        &cancel,
+                    ) {
+                        Ok(srt) => {
+                            if cancel.is_cancelled() {
+                                WhisperEvent::Cancelled { project_gen }
+                            } else {
+                                WhisperEvent::Finished {
+                                    clip_start_us,
+                                    clip_dur_us,
+                                    speed,
+                                    project_gen,
+                                    srt,
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if cancel.is_cancelled() || e.to_string() == "Cancelled" {
+                                WhisperEvent::Cancelled { project_gen }
+                            } else {
+                                WhisperEvent::Failed {
+                                    project_gen,
+                                    message: e.to_string(),
+                                }
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if cancel.is_cancelled() || e.to_string() == "Cancelled" {
+                            WhisperEvent::Cancelled { project_gen }
+                        } else {
+                            WhisperEvent::Failed {
+                                project_gen,
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                };
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            });
     }
 }

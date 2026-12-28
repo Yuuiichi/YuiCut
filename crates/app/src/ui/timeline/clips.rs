@@ -283,7 +283,7 @@ pub(super) fn draw_track_clips(
                             text_clip_painter.text(
                                 Pos2::new(label_rect.left() + 19.0, label_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                &clip.label,
+                                &display_label,
                                 FontId::proportional(11.0),
                                 Color32::WHITE,
                             );
@@ -887,6 +887,55 @@ pub(super) fn draw_track_clips(
                                     TEXT_PRIMARY,
                                 );
                             }
+                        }
+                    }
+                }
+
+                // Third pass: draw keyframe diamonds on top of clips and transition overlays
+                if !track.collapsed {
+                    let ky = (y1 - 3.0) - 8.0;
+                    let r = 4.5_f32;
+                    let kf_stroke = Stroke::new(1.2_f32, Color32::from_rgb(15, 18, 26));
+                    for clip in &track.clips {
+                        if clip.keyframes.is_empty() {
+                            continue;
+                        }
+                        let x0 = time_to_x(clip.timeline_start_us);
+                        let x1 = time_to_x(clip.timeline_end_us());
+                        if x1 < lane_clip_rect.left() || x0 > lane_clip_rect.right() {
+                            continue;
+                        }
+                        let clip_right = x1.max(x0 + 6.0);
+                        for kf_time_us in clip.keyframes.all_keyframe_times() {
+                            let kx = time_to_x(clip.timeline_start_us + kf_time_us);
+                            if kx < x0 || kx > clip_right {
+                                continue;
+                            }
+                            let is_dragged = matches!(
+                                app.drag,
+                                TimelineDrag::MoveKeyframe {
+                                    clip_id,
+                                    current_time_us,
+                                    ..
+                                } if clip_id == clip.id
+                                    && (current_time_us - kf_time_us).abs() <= KEYFRAME_TIME_TOL_US
+                            );
+                            let is_at_playhead = ((clip.timeline_start_us + kf_time_us)
+                                - app.playhead_us)
+                                .abs()
+                                <= KEYFRAME_TIME_TOL_US;
+                            let fill_col = if is_dragged || is_at_playhead {
+                                ACCENT_PURPLE_LIGHT
+                            } else {
+                                Color32::from_rgb(250, 204, 21)
+                            };
+                            let diamond = vec![
+                                Pos2::new(kx, ky - r),
+                                Pos2::new(kx + r, ky),
+                                Pos2::new(kx, ky + r),
+                                Pos2::new(kx - r, ky),
+                            ];
+                            lane_painter.add(Shape::convex_polygon(diamond, fill_col, kf_stroke));
                         }
                     }
                 }

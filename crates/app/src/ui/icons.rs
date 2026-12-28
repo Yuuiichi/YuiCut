@@ -111,19 +111,122 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
         }
         Icon::Type => {
-            line(5.0, 6.0, 19.0, 6.0);
-            line(5.0, 6.0, 5.0, 8.5);
-            line(19.0, 6.0, 19.0, 8.5);
-            line(12.0, 6.0, 12.0, 19.0);
-            line(9.0, 19.0, 15.0, 19.0);
+            // Pixel-centered symmetric serif "T" (exact equal left/right overhang on top and bottom)
+            let ht = 0.5_f32;
+            let cx = rect.center().x.floor() + 0.5;
+            let top_y = p(0.0, 5.5).y.floor() + 0.5;
+            let bot_y = p(0.0, 19.0).y.floor() + 0.5;
+            let top_hw = (7.0 * s).round().max(4.0);
+            let bot_hw = (3.0 * s).round().max(2.0);
+            let tick = (2.5 * s).round().max(1.0);
+            // Top bar
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - top_hw - ht, top_y - ht),
+                    Pos2::new(cx + top_hw + ht, top_y + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Symmetric top end ticks
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - top_hw - ht, top_y - ht),
+                    Pos2::new(cx - top_hw + ht, top_y + tick + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx + top_hw - ht, top_y - ht),
+                    Pos2::new(cx + top_hw + ht, top_y + tick + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Vertical stem
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - ht, top_y - ht),
+                    Pos2::new(cx + ht, bot_y + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Symmetric bottom foot
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - bot_hw - ht, bot_y - ht),
+                    Pos2::new(cx + bot_hw + ht, bot_y + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
         }
         Icon::TypePlus => {
-            line(3.5, 6.0, 14.5, 6.0);
-            line(9.0, 6.0, 9.0, 18.5);
-            line(6.5, 18.5, 11.5, 18.5);
-            // Plus sign bottom-right
-            line(17.5, 12.0, 17.5, 19.0);
-            line(14.0, 15.5, 21.0, 15.5);
+            // Crisp pixel-centered "T" (top ticks, no bottom serif so it never looks like "I")
+            let t_top = p(0.0, 5.0).y.floor() + 0.5;
+            let t_bot = p(0.0, 18.5).y.floor() + 0.5;
+            let t_cx = p(8.0, 0.0).x.floor() + 0.5;
+            let t_hw = (5.0 * s).round().max(3.0);
+            let tick = (2.0 * s).round().max(1.0);
+            let ht = 0.5_f32;
+            // Top bar of T
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(t_cx - t_hw - ht, t_top - ht),
+                    Pos2::new(t_cx + t_hw + ht, t_top + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Small downward ticks at ends of top bar
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(t_cx - t_hw - ht, t_top - ht),
+                    Pos2::new(t_cx - t_hw + ht, t_top + tick + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(t_cx + t_hw - ht, t_top - ht),
+                    Pos2::new(t_cx + t_hw + ht, t_top + tick + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Vertical stem of T
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(t_cx - ht, t_top - ht),
+                    Pos2::new(t_cx + ht, t_bot + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Crisp symmetric pixel-centered "+" at bottom-right
+            let pcx = p(17.5, 0.0).x.floor() + 0.5;
+            let pcy = p(0.0, 15.5).y.floor() + 0.5;
+            let arm = (3.0 * s).round().max(2.0);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(pcx - ht, pcy - arm - ht),
+                    Pos2::new(pcx + ht, pcy + arm + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(pcx - arm - ht, pcy - ht),
+                    Pos2::new(pcx + arm + ht, pcy + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
         }
         Icon::SlidersHorizontal => {
             line(3.5, 6.5, 20.5, 6.5);
@@ -204,11 +307,19 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             filled_poly(&[(7.5, 5.0), (19.5, 12.0), (7.5, 19.0)], color);
         }
         Icon::Pause => {
-            let r1 = Rect::from_min_max(p(6.0, 5.0), p(10.0, 19.0));
-            let r2 = Rect::from_min_max(p(14.0, 5.0), p(18.0, 19.0));
-            let rad = CornerRadius::same((1.5 * s).round() as u8);
-            painter.rect_filled(r1, rad, color);
-            painter.rect_filled(r2, rad, color);
+            // Pixel-snapped symmetric bars of identical integer width
+            let bar_w = (3.8 * s).round().max(2.0);
+            let gap = (4.2 * s).round().max(2.0);
+            let cx = rect.center().x.round();
+            let top = p(0.0, 5.0).y.round();
+            let bot = p(0.0, 19.0).y.round();
+            let left_r = (cx - gap * 0.5).floor();
+            let left_l = left_r - bar_w;
+            let right_l = left_r + gap;
+            let right_r = right_l + bar_w;
+            let rad = CornerRadius::same((1.2 * s).round().clamp(1.0, 2.0) as u8);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(left_l, top), Pos2::new(left_r, bot)), rad, color);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(right_l, top), Pos2::new(right_r, bot)), rad, color);
         }
         Icon::Stop => {
             let r = Rect::from_min_max(p(6.0, 6.0), p(18.0, 18.0));
@@ -270,10 +381,39 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(15.0, 8.5, 19.5, 8.5);
         }
         Icon::Ripple => {
-            // Auto-close gaps: bar on left + left-pointing arrow closing gap
-            line(5.0, 5.0, 5.0, 19.0);
-            line(9.5, 12.0, 19.5, 12.0);
-            poly(&[(13.5, 7.5), (9.0, 12.0), (13.5, 16.5)], false);
+            // Auto-close gaps: crisp pixel-centered stop bar "|" + clean left arrow "←"
+            let ht = 0.5_f32;
+            let bar_x = p(4.0, 0.0).x.floor() + 0.5;
+            let top_y = p(0.0, 5.0).y.floor();
+            let bot_y = p(0.0, 19.0).y.ceil();
+            let cy = rect.center().y.floor() + 0.5;
+            let tip_x = p(8.5, 0.0).x.floor() + 0.5;
+            let tail_x = p(21.0, 0.0).x.ceil();
+            let head = (3.8 * s).round().max(2.5);
+            // Left vertical stop bar
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(bar_x - ht, top_y), Pos2::new(bar_x + ht, bot_y)),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Horizontal shaft
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(tip_x + 0.5, cy - ht),
+                    Pos2::new(tail_x, cy + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Single joined miter chevron arrowhead pointing left
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(tip_x + head, cy - head),
+                    Pos2::new(tip_x, cy),
+                    Pos2::new(tip_x + head, cy + head),
+                ],
+                Stroke::new(sw.clamp(1.15, 1.4), color),
+            ));
         }
         Icon::Undo => {
             poly(&[(8.5, 6.0), (4.0, 10.5), (8.5, 15.0)], false);
@@ -315,14 +455,36 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(21.0, 9.0, 16.0, 15.0);
         }
         Icon::Eye => {
-            arc(12.0, 17.5, 10.5, 228.0, 312.0, 10);
-            arc(12.0, 6.5, 10.5, 48.0, 132.0, 10);
-            painter.circle_stroke(p(12.0, 12.0), 2.8 * s, stroke);
+            // Proper almond eye contour meeting cleanly at left & right corners + filled pupil
+            let steps = 14;
+            let mut upper = Vec::with_capacity(steps + 1);
+            let mut lower = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = 2.5 + 19.0 * t;
+                let arch = 6.2 * (std::f32::consts::PI * t).sin();
+                upper.push(p(x, 12.0 - arch));
+                lower.push(p(x, 12.0 + arch));
+            }
+            painter.add(Shape::line(upper, stroke));
+            painter.add(Shape::line(lower, stroke));
+            painter.circle_filled(p(12.0, 12.0), (2.4 * s).max(1.6), color);
         }
         Icon::EyeOff => {
-            arc(12.0, 17.5, 10.5, 232.0, 308.0, 10);
-            arc(12.0, 6.5, 10.5, 52.0, 128.0, 10);
-            line(4.5, 4.5, 19.5, 19.5);
+            let steps = 14;
+            let mut upper = Vec::with_capacity(steps + 1);
+            let mut lower = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = 2.5 + 19.0 * t;
+                let arch = 6.2 * (std::f32::consts::PI * t).sin();
+                upper.push(p(x, 12.0 - arch));
+                lower.push(p(x, 12.0 + arch));
+            }
+            painter.add(Shape::line(upper, stroke));
+            painter.add(Shape::line(lower, stroke));
+            painter.circle_filled(p(12.0, 12.0), (2.1 * s).max(1.4), color);
+            line(4.0, 4.0, 20.0, 20.0);
         }
         Icon::Package => {
             // Isometric box
@@ -332,39 +494,77 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(12.0, 12.0, 12.0, 21.0);
         }
         Icon::Export => {
-            // Upload / Export tray + arrow up
-            poly(&[(4.5, 14.5), (4.5, 19.0), (19.5, 19.0), (19.5, 14.5)], false);
-            line(12.0, 15.0, 12.0, 5.0);
-            poly(&[(7.5, 9.0), (12.0, 4.5), (16.5, 9.0)], false);
-        }
-        Icon::Plus => {
-            let thickness = (size * 0.14).round().clamp(1.0, 3.0);
-            let is_even = (thickness as i32) % 2 == 0;
-            let cx = if is_even {
-                rect.center().x.round()
-            } else {
-                rect.center().x.floor() + 0.5
-            };
-            let cy = if is_even {
-                rect.center().y.round()
-            } else {
-                rect.center().y.floor() + 0.5
-            };
-            let half_t = thickness * 0.5;
-            let arm = ((size * 0.72 - thickness) * 0.5).round().max(2.0);
-            let half_len = arm + half_t;
+            // Crisp pixel-centered tray + clean upward arrow with joined miter apex
+            let ht = 0.5_f32;
+            let cx = rect.center().x.floor() + 0.5;
+            let tray_hw = (7.0 * s).round().max(4.0);
+            let tray_top = p(0.0, 14.5).y.floor() + 0.5;
+            let tray_bot = p(0.0, 19.0).y.floor() + 0.5;
+            let tip_y = p(0.0, 4.5).y.floor() + 0.5;
+            let shaft_bot = p(0.0, 14.5).y.floor() + 0.5;
+            let head = (3.8 * s).round().max(2.5);
+            // Tray left, right, bottom walls (exact integer corners)
             painter.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(cx - half_t, cy - half_len),
-                    Pos2::new(cx + half_t, cy + half_len),
+                    Pos2::new(cx - tray_hw - ht, tray_top - ht),
+                    Pos2::new(cx - tray_hw + ht, tray_bot + ht),
                 ),
                 CornerRadius::ZERO,
                 color,
             );
             painter.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(cx - half_len, cy - half_t),
-                    Pos2::new(cx + half_len, cy + half_t),
+                    Pos2::new(cx + tray_hw - ht, tray_top - ht),
+                    Pos2::new(cx + tray_hw + ht, tray_bot + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - tray_hw - ht, tray_bot - ht),
+                    Pos2::new(cx + tray_hw + ht, tray_bot + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Vertical arrow shaft
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - ht, tip_y + 0.5),
+                    Pos2::new(cx + ht, shaft_bot + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            // Single joined miter chevron pointing up
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(cx - head, tip_y + head),
+                    Pos2::new(cx, tip_y),
+                    Pos2::new(cx + head, tip_y + head),
+                ],
+                Stroke::new(sw.clamp(1.15, 1.4), color),
+            ));
+        }
+        Icon::Plus => {
+            // Exact 1px-sharp pixel-centered symmetric cross matching sibling icon stroke weight
+            let cx = rect.center().x.floor() + 0.5;
+            let cy = rect.center().y.floor() + 0.5;
+            let ht = if size > 18.0 { 1.0_f32 } else { 0.5_f32 };
+            let arm = (size * 0.34).round().max(3.0);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - ht, cy - arm - ht),
+                    Pos2::new(cx + ht, cy + arm + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - arm - ht, cy - ht),
+                    Pos2::new(cx + arm + ht, cy + ht),
                 ),
                 CornerRadius::ZERO,
                 color,
@@ -374,10 +574,38 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             poly(&[(4.0, 5.5), (20.0, 5.5), (14.0, 12.5), (14.0, 18.5), (10.0, 16.5), (10.0, 12.5)], true);
         }
         Icon::ZoomIn => {
-            painter.circle_stroke(p(10.5, 10.5), 6.0 * s, stroke);
-            line(15.0, 15.0, 20.0, 20.0);
-            line(10.5, 7.8, 10.5, 13.2);
-            line(7.8, 10.5, 13.2, 10.5);
+            // Both lens ring and 1px "+" cross share the exact same single-pixel center (floor + 0.5)
+            let cx = p(10.0, 10.0).x.floor() + 0.5;
+            let cy = p(10.0, 10.0).y.floor() + 0.5;
+            let r = (6.8 * s).clamp(4.2, 7.0);
+            let ht = 0.5_f32;
+            let arm = ((r - 2.0).floor()).max(2.0);
+            painter.circle_stroke(Pos2::new(cx, cy), r, Stroke::new(sw.clamp(1.15, 1.4), color));
+            let diag = r * std::f32::consts::FRAC_1_SQRT_2;
+            let handle = (4.2 * s).max(2.5);
+            painter.line_segment(
+                [
+                    Pos2::new(cx + diag, cy + diag),
+                    Pos2::new(cx + diag + handle, cy + diag + handle),
+                ],
+                Stroke::new(sw.clamp(1.2, 1.5), color),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - ht, cy - arm - ht),
+                    Pos2::new(cx + ht, cy + arm + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - arm - ht, cy - ht),
+                    Pos2::new(cx + arm + ht, cy + ht),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
         }
         Icon::ArrowUp => {
             line(12.0, 18.5, 12.0, 5.5);

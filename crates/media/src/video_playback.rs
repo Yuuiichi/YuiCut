@@ -1,15 +1,15 @@
 use crate::backend::RgbaFrame;
 use crate::ffmpeg_cli::hidden_command;
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use uuid::Uuid;
-use yuicut_core::{us_to_secs, MediaAsset, TimeUs};
+use yuicut_core::{us_to_secs, BlurKind, MediaAsset, TimeUs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoStreamKey {
@@ -18,6 +18,7 @@ pub struct VideoStreamKey {
     pub max_width: u32,
     pub speed_milli: u32,
     pub color_key: (i16, i16, i16),
+    pub blur_key: (u8, u16),
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,8 @@ impl VideoPlaybackStream {
         play_dur_us: TimeUs,
         speed: f32,
         color_adjust: yuicut_core::ColorAdjust,
+        blur: (BlurKind, f32),
+        live_playhead_us: Arc<AtomicI64>,
         on_first_frame: impl Fn() + Send + 'static,
     ) {
         self.stop();
@@ -93,11 +96,15 @@ impl VideoPlaybackStream {
             (tw, th)
         };
 
-        let target_fps = if asset.fps > 1.0 && asset.fps <= 144.0 {
-            asset.fps
+        let target_fps = if asset.fps.is_finite() && asset.fps >= 1.0 {
+            asset.fps.clamp(1.0, 60.0)
         } else {
             30.0
         };
+
+        let decode_threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 6))
+            .unwrap_or(4);
 
         let src_start_s = us_to_secs(src_start_us.max(0));
         let src_dur_s = us_to_secs(play_dur_us.max(16_000)) * spd as f64;
@@ -106,13 +113,27 @@ impl VideoPlaybackStream {
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
+            "-probesize".into(),
+            "1000000".into(),
+            "-analyzeduration".into(),
+            "500000".into(),
+            "-fflags".into(),
+            "+fastseek".into(),
+            "-threads".into(),
+            decode_threads.to_string(),
             "-ss".into(),
             format!("{src_start_s:.4}"),
             "-t".into(),
             format!("{src_dur_s:.4}"),
             "-i".into(),
             asset.path.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v:0".into(),
             "-an".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-sws_flags".into(),
+            "fast_bilinear".into(),
         ];
         let mut vf_parts = Vec::new();
         if (spd - 1.0).abs() > 0.01 {
@@ -123,6 +144,11 @@ impl VideoPlaybackStream {
         }
         if let Some(eq_filter) = crate::filtergraph::build_color_eq_filter(&color_adjust) {
             vf_parts.push(eq_filter);
+        }
+        if let Some(blur_f) =
+            crate::filtergraph::build_blur_filter(blur.0, blur.1, target_w, target_h)
+        {
+            vf_parts.push(blur_f);
         }
         if !vf_parts.is_empty() {
             args.push("-vf".into());
@@ -138,11 +164,15 @@ impl VideoPlaybackStream {
             "pipe:1".into(),
         ]);
 
+        let frame_bytes = (target_w as usize) * (target_h as usize) * 4;
+        let queue_cap = if frame_bytes > 16_000_000 { 6 } else { 12 };
+        let recycle_cap = queue_cap + 4;
+
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let (frame_tx, frame_rx) = crossbeam_channel::bounded::<StreamedVideoFrame>(4);
-        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(6);
+        let (frame_tx, frame_rx) = crossbeam_channel::bounded::<StreamedVideoFrame>(queue_cap);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(recycle_cap);
 
         let ffmpeg = ffmpeg_path.to_path_buf();
         let stop_c = Arc::clone(&stop);
@@ -157,6 +187,7 @@ impl VideoPlaybackStream {
                 target_h,
                 target_fps,
                 start_timeline_us,
+                live_playhead_us,
                 stop_c,
                 ready_c,
                 child_c,
@@ -232,17 +263,16 @@ impl VideoPlaybackStream {
 
     pub fn stop(&mut self) {
         self.active_key = None;
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.frame_rx = None;
         self.recycle_tx = None;
         self.next_frame = None;
-        if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::SeqCst);
-        }
         if let Some(slot) = self.child_handle.take() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(mut child) = guard.take() {
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(child) = guard.as_mut() {
                     let _ = child.kill();
-                    let _ = child.wait();
                 }
             }
         }
@@ -253,23 +283,7 @@ impl VideoPlaybackStream {
 
 impl Drop for VideoPlaybackStream {
     fn drop(&mut self) {
-        self.frame_rx = None;
-        self.recycle_tx = None;
-        self.next_frame = None;
-        if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(slot) = self.child_handle.take() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.stop();
     }
 }
 
@@ -281,6 +295,7 @@ fn run_video_stream(
     height: u32,
     fps: f64,
     start_timeline_us: TimeUs,
+    live_playhead_us: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
@@ -288,6 +303,11 @@ fn run_video_stream(
     recycle_rx: Receiver<Vec<u8>>,
     on_first_frame: impl Fn(),
 ) {
+    if stop.load(Ordering::Relaxed) {
+        ready.store(true, Ordering::Release);
+        return;
+    }
+
     let mut child = match hidden_command(ffmpeg)
         .args(args)
         .stdout(Stdio::piped())
@@ -301,7 +321,7 @@ fn run_video_stream(
         }
     };
 
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         ready.store(true, Ordering::Release);
@@ -312,31 +332,51 @@ fn run_video_stream(
         *guard = Some(child);
     }
 
-    let frame_bytes = (width * height * 4) as usize;
-    let mut frame_idx: u64 = 0;
-
-    while !stop.load(Ordering::Acquire) {
-        let mut buf = recycle_rx
-            .try_recv()
-            .ok()
-            .filter(|b| b.len() == frame_bytes)
-            .unwrap_or_else(|| vec![0u8; frame_bytes]);
-        let mut filled = 0usize;
-        while filled < frame_bytes && !stop.load(Ordering::Acquire) {
-            match stdout.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+    if stop.load(Ordering::Relaxed) {
+        ready.store(true, Ordering::Release);
+        if let Ok(mut guard) = child_slot.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
             }
         }
+        return;
+    }
 
-        if filled < frame_bytes || stop.load(Ordering::Acquire) {
+    let mut reader = BufReader::with_capacity(512 * 1024, stdout);
+    let frame_bytes = (width as usize) * (height as usize) * 4;
+    let frame_dur_us = (1_000_000.0 / fps).round() as TimeUs;
+    let mut frame_idx: u64 = 0;
+    let mut reusable_buf: Option<Vec<u8>> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut buf = reusable_buf
+            .take()
+            .or_else(|| recycle_rx.try_recv().ok().filter(|b| b.len() == frame_bytes))
+            .unwrap_or_else(|| vec![0u8; frame_bytes]);
+
+        match reader.read_exact(&mut buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => break,
+        }
+
+        if stop.load(Ordering::Relaxed) {
             break;
         }
 
         let timeline_us =
             start_timeline_us + ((frame_idx as f64 / fps) * 1_000_000.0).round() as TimeUs;
+
+        if frame_idx > 0 {
+            let live_us = live_playhead_us.load(Ordering::Relaxed);
+            if live_us > start_timeline_us && timeline_us + frame_dur_us * 2 < live_us {
+                reusable_buf = Some(buf);
+                frame_idx += 1;
+                continue;
+            }
+        }
+
         let mut msg = StreamedVideoFrame {
             timeline_us,
             frame: RgbaFrame {
@@ -347,7 +387,7 @@ fn run_video_stream(
         };
 
         let mut sent = false;
-        while !stop.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Relaxed) {
             match frame_tx.send_timeout(msg, Duration::from_millis(10)) {
                 Ok(()) => {
                     sent = true;
@@ -370,6 +410,7 @@ fn run_video_stream(
         frame_idx += 1;
     }
 
+    drop(reader);
     ready.store(true, Ordering::Release);
     if let Ok(mut guard) = child_slot.lock() {
         if let Some(mut c) = guard.take() {

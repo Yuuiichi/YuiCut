@@ -9,6 +9,10 @@ fn default_use_proxies() -> bool {
     true
 }
 
+fn default_whisper_language() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
@@ -21,6 +25,12 @@ pub struct AppPreferences {
     pub use_proxies: bool,
     #[serde(default)]
     pub auto_proxy_over_1080p: bool,
+    #[serde(default)]
+    pub whisper_cli_path: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_model_path: Option<PathBuf>,
+    #[serde(default = "default_whisper_language")]
+    pub whisper_language: String,
 }
 
 impl Default for AppPreferences {
@@ -32,6 +42,9 @@ impl Default for AppPreferences {
             recent_projects: Vec::new(),
             use_proxies: true,
             auto_proxy_over_1080p: false,
+            whisper_cli_path: None,
+            whisper_model_path: None,
+            whisper_language: default_whisper_language(),
         }
     }
 }
@@ -231,6 +244,7 @@ impl YuiCutApp {
 
     pub fn reset_to_new_project(&mut self) {
         self.project_gen = self.project_gen.wrapping_add(1);
+        self.cancel_whisper_subtitles();
         self.stop_playback();
         self.history = HistoryStack::new(100);
         let untitled = self.t().untitled_project;
@@ -240,6 +254,9 @@ impl YuiCutApp {
         self.clipboard_clips.clear();
         self.context_clip_id = None;
         self.context_marker_id = None;
+        self.context_empty_gap = None;
+        self.context_keyframe = None;
+        self.pending_drop_batches.clear();
         self.inspector_edit_session = None;
         self.playhead_us = 0;
         self.frame_cache.clear();
@@ -274,6 +291,7 @@ impl YuiCutApp {
 
     pub fn load_project_into_state(&mut self, mut proj: Project, path: Option<PathBuf>) {
         self.project_gen = self.project_gen.wrapping_add(1);
+        self.cancel_whisper_subtitles();
         for asset in &mut proj.assets {
             if asset.modified_at_secs.is_none() && asset.path.exists() {
                 asset.modified_at_secs = std::fs::metadata(&asset.path)
@@ -312,6 +330,9 @@ impl YuiCutApp {
         self.clear_clip_selection();
         self.context_clip_id = None;
         self.context_marker_id = None;
+        self.context_empty_gap = None;
+        self.context_keyframe = None;
+        self.pending_drop_batches.clear();
         self.drag = TimelineDrag::None;
         self.snap_guide_us = None;
         self.dragging_asset_id = None;

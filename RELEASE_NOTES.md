@@ -1,18 +1,41 @@
-# YuiCut `v1.0.1`
+# YuiCut `v1.1.0`
 
-Maintenance and security hardening patch release for **YuiCut**.
+A major feature release bringing **Linux x64 builds**, **keyframe animation**, **interactive canvas transform controls**, **offline Whisper auto-subtitles**, **blur/pixelate effects**, **animated text**, and faster timeline editing.
 
-## What's Changed Since `v1.0.0`
+## What's New
 
-- **Supply-chain & CI/Release hardening:**
-  - Pinned GitHub Actions dependencies and FFmpeg release verification in `.github/workflows/release.yml` and `.github/workflows/ci.yml`.
-  - Enforced locked builds (`Cargo.lock`) for reproducible release binaries.
-- **Safer FFmpeg binary discovery:**
-  - Hardened `ffmpeg.exe` / `ffprobe.exe` resolution in `yuicut-media` to prefer the bundled `bin/` folder next to `YuiCut.exe` and avoid unintended binary pickup from nearby folders.
-- **Documentation:** Added the **Listed on Rustyard** badge to `README.md`.
+### Linux x64 Support
+- Added official **Linux x64** CI and release packaging (`YuiCut-v1.1.0-linux-x64.tar.gz` + `.sha256`), built alongside the portable Windows x64 ZIP.
 
-## Quick Install (Portable Windows x64)
+### Keyframe Animation & Interactive Preview
+- **Keyframes with Easing:** Animate clip properties over time with `Linear`, `Ease In`, `Ease Out`, and `Ease In/Out` curves, plus timeline keyframe markers and Inspector navigation (Previous / Next / Add / Remove).
+- **Interactive Video Gizmo & Snap Guides:** Drag and transform video/image clips directly inside the preview canvas with magnetic center/edge snap guides.
 
-1. Download `YuiCut-v1.0.1-windows-x64.zip`.
-2. Extract the archive wherever you prefer.
-3. Run `YuiCut.exe` (already bundles `bin/ffmpeg.exe` and `bin/ffprobe.exe`).
+### Offline Auto-Subtitles (Whisper CLI)
+- Generate timed subtitles directly from any clip's audio using a local `whisper.cpp` CLI binary (`whisper-cli` auto-detected in `./bin` or configured in Preferences) and a local `ggml` `.bin` model — 100% offline.
+- Trigger from the **Titles** panel or the timeline clip context menu, with live status pill and safe cancellation on exit.
+
+### Effects & Text Animations
+- **Blur & Pixelate Effects:** Apply adjustable **Blur** or **Pixelate** to video clips from the Inspector (rendered both in preview and export).
+- **Text Animations:** Animate titles and captions with **Fade**, **Slide Up**, **Slide Down**, and **Pop** with configurable duration.
+
+### Faster Timeline & Editing Workflow
+- **Drag-and-drop directly onto timeline tracks:** Drop media files from Windows Explorer / Linux file managers straight onto a specific track and timestamp.
+- **Ripple Editing & Gaps:** Added **Ripple Trim** start/end to playhead (`Q` / `W`), **Ripple Delete** (`Shift+Del`), and **Close Gap** in the clip context menu.
+- **Copy & Paste Clip Attributes:** Transfer transform, color, effects, and settings between clips with `Ctrl+Shift+C` / `Ctrl+Shift+V`.
+- **Track Solo:** Isolate individual audio/video tracks with the new **Solo** button.
+- **Faster Navigation:** Step 10 frames with `Shift+←` / `Shift+→` and jump between edit points with `↑` / `↓`.
+
+### Fixes & Polish
+- Pressing `Delete` while a timeline clip is selected now removes only the clip without accidentally deleting the asset from the Media Library.
+- Made the Keyboard Shortcuts (`F1`) modal scrollable and refined the Export summary layout.
+
+## Quick Install
+
+### Windows x64 (Portable)
+1. Download `YuiCut-v1.1.0-windows-x64.zip`.
+2. Extract anywhere and run `YuiCut.exe` (bundles `bin/ffmpeg.exe` and `bin/ffprobe.exe`).
+
+### Linux x64
+1. Ensure `ffmpeg` and `ffprobe` are installed in your `PATH`.
+2. Download and extract `YuiCut-v1.1.0-linux-x64.tar.gz`, then run `./YuiCut`.

@@ -8,6 +8,7 @@ use crossbeam_channel::{Receiver, Sender};
 use egui::{Context, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +19,10 @@ use yuicut_media::{
     DetectedGpuCodec, ExportCancelHandle, ExportCodec, ExportFormat, ExportProgress,
     FfmpegCliBackend, MediaBackend, RgbaFrame, VideoPlaybackStream, EXPORT_CANCELLED_ERR,
 };
-use yuicut_render::{rgba_frame_to_color_image, FrameCache, FrameKey, PreviewTexture};
+use yuicut_render::{
+    rgba_frame_to_color_image, rgba_frame_to_color_image_opaque, FrameCache, FrameKey,
+    PreviewTexture,
+};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
     Media,
@@ -47,13 +51,14 @@ pub struct DecodeRequest {
     pub clip_id: Uuid,
     pub asset: MediaAsset,
     pub time_us: TimeUs,
-    pub max_width: u32,
+    pub gen: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecodeResult {
     pub key: FrameKey,
-    pub frame: Option<RgbaFrame>,
+    pub gen: u64,
+    pub image: Option<Arc<egui::ColorImage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,8 +85,17 @@ pub enum ImportEvent {
         project_gen: u64,
     },
     Failed {
+        path: PathBuf,
         project_gen: u64,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTimelineDropBatch {
+    pub project_gen: u64,
+    pub target_track_idx: usize,
+    pub start_time_us: TimeUs,
+    pub slots: Vec<(PathBuf, Option<Option<Uuid>>)>,
 }
 
 pub struct ProxyJob {
@@ -127,6 +141,24 @@ pub enum AssetAnalysisEvent {
         asset_id: Uuid,
         time_us: TimeUs,
         frame: RgbaFrame,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum WhisperEvent {
+    Finished {
+        clip_start_us: TimeUs,
+        clip_dur_us: TimeUs,
+        speed: f32,
+        project_gen: u64,
+        srt: String,
+    },
+    Failed {
+        project_gen: u64,
+        message: String,
+    },
+    Cancelled {
+        project_gen: u64,
     },
 }
 
@@ -246,6 +278,8 @@ pub enum TimelineDrag {
     },
     AdjustVolume {
         clip_id: Uuid,
+        press_y: f32,
+        started: bool,
         snapshot_pushed: bool,
     },
     AdjustFadeIn {
@@ -258,6 +292,13 @@ pub enum TimelineDrag {
         clip_id: Uuid,
         start_x: f32,
         start_fade_us: TimeUs,
+        snapshot_pushed: bool,
+    },
+    MoveKeyframe {
+        clip_id: Uuid,
+        orig_time_us: TimeUs,
+        current_time_us: TimeUs,
+        orig_keyframes: ClipKeyframes,
         snapshot_pushed: bool,
     },
     ResizeTrack {
@@ -288,12 +329,18 @@ pub struct PreviewTextDrag {
     pub snapshot_pushed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum PreviewClipDragMode {
+    Move { start_pos_x: f32, start_pos_y: f32 },
+    Scale { start_dist: f32, start_scale: f32 },
+    Rotate { start_angle: f32, start_rotation_deg: f32 },
+}
+
 #[derive(Debug, Clone)]
 pub struct PreviewClipDrag {
     pub clip_id: Uuid,
     pub start_mouse: egui::Pos2,
-    pub start_pos_x: f32,
-    pub start_pos_y: f32,
+    pub mode: PreviewClipDragMode,
     pub snapshot_pushed: bool,
 }
 
@@ -449,8 +496,14 @@ pub struct YuiCutApp {
     pub selected_clip_id: Option<Uuid>,
     pub selected_clip_ids: Vec<Uuid>,
     pub clipboard_clips: Vec<(usize, Clip)>,
+    pub clipboard_attributes: Option<ClipAttributes>,
     pub context_clip_id: Option<Uuid>,
     pub context_marker_id: Option<Uuid>,
+    pub context_empty_gap: Option<(usize, TimeUs)>,
+    pub context_keyframe: Option<(Uuid, TimeUs)>,
+    pub timeline_tracks_rect: Option<egui::Rect>,
+    pub timeline_base_y: f32,
+    pub pending_drop_batches: Vec<PendingTimelineDropBatch>,
     pub left_tab: LeftTab,
 
     // Playback & timeline viewport
@@ -491,6 +544,8 @@ pub struct YuiCutApp {
     pub cpu_threads: usize,
     decode_tx: Sender<DecodeRequest>,
     decode_rx: Receiver<DecodeResult>,
+    pub decode_gen: Arc<AtomicU64>,
+    pub live_playhead_us: Arc<AtomicI64>,
     pending_keys: HashSet<FrameKey>,
     import_job_tx: Sender<ImportJob>,
     import_res_rx: Receiver<ImportEvent>,
@@ -540,6 +595,12 @@ pub struct YuiCutApp {
     pub export_modal: ExportModalState,
     export_rx: Option<Receiver<Result<ExportProgress, String>>>,
     export_cancel: Option<ExportCancelHandle>,
+
+    // Offline Auto-Subtitles (Whisper CLI)
+    pub whisper_rx: Option<Receiver<WhisperEvent>>,
+    pub whisper_cancel: Option<ExportCancelHandle>,
+    pub whisper_status: Option<String>,
+    pub whisper_running: bool,
 }
 
 impl YuiCutApp {
@@ -627,40 +688,100 @@ impl YuiCutApp {
 
         let (req_tx, req_rx) = crossbeam_channel::unbounded::<DecodeRequest>();
         let (res_tx, res_rx) = crossbeam_channel::unbounded::<DecodeResult>();
+        let decode_gen = Arc::new(AtomicU64::new(0));
+        let live_playhead_us = Arc::new(AtomicI64::new(0));
 
-        let worker_shared = Arc::clone(&shared_backend);
-        let worker_ctx = egui_ctx.clone();
-        thread::spawn(move || {
-            while let Ok(first) = req_rx.recv() {
-                // Drain stale requests per clip (latest-wins per clip so multi-clip same-asset PiP all decode)
-                let mut batch: HashMap<Uuid, DecodeRequest> = HashMap::new();
-                batch.insert(first.clip_id, first);
-                while let Ok(newer) = req_rx.try_recv() {
-                    let clip_id = newer.clip_id;
-                    let new_key = newer.key;
-                    if let Some(dropped) = batch.insert(clip_id, newer) {
-                        if dropped.key != new_key {
-                            let _ = res_tx.send(DecodeResult {
-                                key: dropped.key,
-                                frame: None,
+        for idx in 0..2 {
+            let worker_rx = req_rx.clone();
+            let worker_tx = res_tx.clone();
+            let worker_shared = Arc::clone(&shared_backend);
+            let worker_ctx = egui_ctx.clone();
+            let worker_gen = Arc::clone(&decode_gen);
+            let _ = thread::Builder::new()
+                .name(format!("yuicut-decode-worker-{idx}"))
+                .spawn(move || {
+                    while let Ok(first) = worker_rx.recv() {
+                        // Drain stale requests per clip (latest-wins per clip so multi-clip same-asset PiP all decode)
+                        let mut batch: HashMap<Uuid, DecodeRequest> = HashMap::new();
+                        let cur_gen = worker_gen.load(Ordering::Relaxed);
+                        if first.gen != cur_gen {
+                            let _ = worker_tx.send(DecodeResult {
+                                key: first.key,
+                                gen: first.gen,
+                                image: None,
                             });
+                        } else {
+                            batch.insert(first.clip_id, first);
+                        }
+                        while let Ok(newer) = worker_rx.try_recv() {
+                            let cur_gen = worker_gen.load(Ordering::Relaxed);
+                            if newer.gen != cur_gen {
+                                let _ = worker_tx.send(DecodeResult {
+                                    key: newer.key,
+                                    gen: newer.gen,
+                                    image: None,
+                                });
+                                continue;
+                            }
+                            let clip_id = newer.clip_id;
+                            let new_key = newer.key;
+                            if let Some(dropped) = batch.insert(clip_id, newer) {
+                                if dropped.key != new_key {
+                                    let _ = worker_tx.send(DecodeResult {
+                                        key: dropped.key,
+                                        gen: dropped.gen,
+                                        image: None,
+                                    });
+                                }
+                            }
+                        }
+                        for req in batch.into_values() {
+                            if req.gen != worker_gen.load(Ordering::Relaxed) {
+                                let _ = worker_tx.send(DecodeResult {
+                                    key: req.key,
+                                    gen: req.gen,
+                                    image: None,
+                                });
+                                continue;
+                            }
+                            let cur_backend = Arc::clone(
+                                &worker_shared.read().unwrap_or_else(|e| e.into_inner()),
+                            );
+                            let frame = cur_backend
+                                .decode_frame_cancellable(
+                                    &req.asset,
+                                    req.time_us,
+                                    req.key.max_width,
+                                    &worker_gen,
+                                    req.gen,
+                                )
+                                .ok()
+                                .flatten();
+                            let image = if req.gen != worker_gen.load(Ordering::Relaxed) {
+                                None
+                            } else {
+                                frame.map(|f| {
+                                    let img = if req.asset.kind == MediaKind::Video {
+                                        rgba_frame_to_color_image_opaque(&f)
+                                    } else {
+                                        rgba_frame_to_color_image(&f)
+                                    };
+                                    Arc::new(img)
+                                })
+                            };
+                            let has_img = image.is_some();
+                            let _ = worker_tx.send(DecodeResult {
+                                key: req.key,
+                                gen: req.gen,
+                                image,
+                            });
+                            if has_img {
+                                worker_ctx.request_repaint();
+                            }
                         }
                     }
-                }
-                for req in batch.into_values() {
-                    let cur_backend =
-                        Arc::clone(&worker_shared.read().unwrap_or_else(|e| e.into_inner()));
-                    let frame = cur_backend
-                        .decode_frame(&req.asset, req.time_us, req.max_width)
-                        .ok();
-                    let _ = res_tx.send(DecodeResult {
-                        key: req.key,
-                        frame,
-                    });
-                    worker_ctx.request_repaint();
-                }
-            }
-        });
+                });
+        }
 
         let (import_job_tx, import_job_rx) = crossbeam_channel::unbounded::<ImportJob>();
         let (import_res_tx, import_res_rx) = crossbeam_channel::unbounded::<ImportEvent>();
@@ -707,7 +828,7 @@ impl YuiCutApp {
                                 }
                                 Err(e) => {
                                     tracing::warn!("Error importando {}: {e}", path.display());
-                                    let _ = tx.send(ImportEvent::Failed { project_gen });
+                                    let _ = tx.send(ImportEvent::Failed { path, project_gen });
                                     imp_ctx.request_repaint();
                                 }
                             }
@@ -840,8 +961,14 @@ impl YuiCutApp {
             selected_clip_id: None,
             selected_clip_ids: Vec::new(),
             clipboard_clips: Vec::new(),
+            clipboard_attributes: None,
             context_clip_id: None,
             context_marker_id: None,
+            context_empty_gap: None,
+            context_keyframe: None,
+            timeline_tracks_rect: None,
+            timeline_base_y: 0.0,
+            pending_drop_batches: Vec::new(),
             left_tab: LeftTab::Media,
             playhead_us: 0,
             is_playing: false,
@@ -878,6 +1005,8 @@ impl YuiCutApp {
             cpu_threads,
             decode_tx: req_tx,
             decode_rx: res_rx,
+            decode_gen,
+            live_playhead_us,
             pending_keys: HashSet::new(),
             import_job_tx,
             import_res_rx,
@@ -892,7 +1021,7 @@ impl YuiCutApp {
             project_gen: 0,
             proxy_job_tx,
             proxy_res_rx,
-            frame_cache: FrameCache::new(128),
+            frame_cache: FrameCache::new(256),
             preview_textures: HashMap::new(),
             thumb_textures: HashMap::new(),
             filmstrip_textures: HashMap::new(),
@@ -932,6 +1061,10 @@ impl YuiCutApp {
             },
             export_rx: None,
             export_cancel: None,
+            whisper_rx: None,
+            whisper_cancel: None,
+            whisper_status: None,
+            whisper_running: false,
         }
     }
 
@@ -1091,6 +1224,9 @@ impl YuiCutApp {
     }
 
     pub fn poll_background_tasks(&mut self, ctx: &Context) {
+        self.live_playhead_us
+            .store(self.playhead_us, Ordering::Relaxed);
+
         if !self.retired_textures.is_empty() {
             self.retired_textures.retain_mut(|(frames, _)| {
                 *frames = frames.saturating_sub(1);
@@ -1125,14 +1261,17 @@ impl YuiCutApp {
         }
 
         // 1. Poll decoded frames (insert into cache & clear pending keys)
+        let cur_decode_gen = self.decode_gen.load(Ordering::Relaxed);
         while let Ok(res) = self.decode_rx.try_recv() {
             self.pending_keys.remove(&res.key);
+            if res.gen != cur_decode_gen || res.key.max_width != self.preview_max_width {
+                continue;
+            }
             if self.project.find_asset(res.key.asset_id).is_none() {
                 continue;
             }
-            if let Some(frame) = res.frame {
-                let img = Arc::new(rgba_frame_to_color_image(&frame));
-                self.frame_cache.insert(res.key, Arc::clone(&img));
+            if let Some(img) = res.image {
+                self.frame_cache.insert(res.key, img);
             }
         }
 
@@ -1146,12 +1285,23 @@ impl YuiCutApp {
                     }
                     self.pending_imports = self.pending_imports.saturating_sub(1);
                     let asset_id = asset.id;
+                    let asset_path = asset.path.clone();
                     let should_auto_proxy = self.prefs.auto_proxy_over_1080p
                         && asset.kind == MediaKind::Video
                         && (asset.width > 1920 || asset.height > 1080);
                     self.project.assets.push(asset);
                     if should_auto_proxy {
                         self.queue_proxy_for_asset(asset_id);
+                    }
+                    'resolve_probed: for batch in &mut self.pending_drop_batches {
+                        if batch.project_gen == project_gen {
+                            for slot in &mut batch.slots {
+                                if slot.1.is_none() && slot.0 == asset_path {
+                                    slot.1 = Some(Some(asset_id));
+                                    break 'resolve_probed;
+                                }
+                            }
+                        }
                     }
                     imported_any = true;
                 }
@@ -1174,17 +1324,115 @@ impl YuiCutApp {
                     );
                     self.thumb_textures.insert(asset_id, tex);
                 }
-                ImportEvent::Failed { project_gen } => {
+                ImportEvent::Failed { path, project_gen } => {
                     if project_gen != self.project_gen {
                         continue;
                     }
                     self.pending_imports = self.pending_imports.saturating_sub(1);
+                    'resolve_failed: for batch in &mut self.pending_drop_batches {
+                        if batch.project_gen == project_gen {
+                            for slot in &mut batch.slots {
+                                if slot.1.is_none() && slot.0 == path {
+                                    slot.1 = Some(None);
+                                    break 'resolve_failed;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         if imported_any {
             self.mark_dirty();
             self.sync_project_specs_from_timeline();
+        }
+        if !self.pending_drop_batches.is_empty() {
+            let cur_gen = self.project_gen;
+            self.pending_drop_batches
+                .retain(|b| b.project_gen == cur_gen);
+            let mut completed = Vec::new();
+            let mut remaining = Vec::new();
+            for batch in self.pending_drop_batches.drain(..) {
+                let all_resolved = batch.slots.iter().all(|(_, res)| res.is_some());
+                if all_resolved {
+                    completed.push(batch);
+                } else {
+                    remaining.push(batch);
+                }
+            }
+            self.pending_drop_batches = remaining;
+            if !completed.is_empty() {
+                let mut inserted_any = false;
+                let before = self.project.clone();
+                let mut affected_tracks = Vec::new();
+                let mut analyzed_ids = Vec::new();
+                let mut last_clip_id = None;
+                for batch in completed {
+                    let mut cursor_us = batch.start_time_us.max(0);
+                    for (_, resolved) in batch.slots {
+                        let Some(Some(asset_id)) = resolved else {
+                            continue;
+                        };
+                        let Some(asset) = self.project.find_asset(asset_id).cloned() else {
+                            continue;
+                        };
+                        let expected_kind = match asset.kind {
+                            MediaKind::Audio => TrackKind::Audio,
+                            _ => TrackKind::Video,
+                        };
+                        let preferred = batch.target_track_idx;
+                        let target_ti = if preferred < self.project.tracks.len()
+                            && !self.project.tracks[preferred].locked
+                            && self.project.tracks[preferred].kind == expected_kind
+                        {
+                            Some(preferred)
+                        } else {
+                            self.project
+                                .tracks
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| !t.locked && t.kind == expected_kind)
+                                .min_by_key(|(i, _)| (*i as isize - preferred as isize).unsigned_abs())
+                                .map(|(i, _)| i)
+                        };
+                        let Some(ti) = target_ti else {
+                            continue;
+                        };
+                        if let Ok(clip_id) =
+                            add_media_clip_to_track(&mut self.project, ti, asset_id, cursor_us)
+                        {
+                            cursor_us += asset.duration_us.max(MIN_CLIP_DURATION_US);
+                            inserted_any = true;
+                            last_clip_id = Some(clip_id);
+                            if !affected_tracks.contains(&ti) {
+                                affected_tracks.push(ti);
+                            }
+                            if !analyzed_ids.contains(&asset_id) {
+                                analyzed_ids.push(asset_id);
+                            }
+                        }
+                    }
+                }
+                if inserted_any {
+                    self.history.push(before);
+                    self.mark_dirty();
+                    for ti in affected_tracks {
+                        yuicut_core::sync_transitions_on_track(
+                            &mut self.project,
+                            ti,
+                            self.auto_crossfade,
+                        );
+                    }
+                    for aid in analyzed_ids {
+                        self.ensure_asset_analyzed(aid);
+                    }
+                    if let Some(cid) = last_clip_id {
+                        self.select_single_clip(cid);
+                    }
+                    self.sync_project_specs_from_timeline();
+                    self.restart_audio_from_playhead();
+                }
+            }
         }
 
         // 1a2. Poll background 720p proxy generation results
@@ -1331,6 +1579,134 @@ impl YuiCutApp {
             }
         }
 
+        // 2a. Poll offline Whisper subtitle generation
+        let mut whisper_event: Option<WhisperEvent> = None;
+        let mut whisper_disconnected = false;
+        if let Some(rx) = &self.whisper_rx {
+            match rx.try_recv() {
+                Ok(ev) => whisper_event = Some(ev),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    whisper_disconnected = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(ev) = whisper_event {
+            self.whisper_running = false;
+            self.whisper_rx = None;
+            self.whisper_cancel = None;
+            match ev {
+                WhisperEvent::Finished {
+                    clip_start_us,
+                    clip_dur_us,
+                    speed,
+                    project_gen,
+                    srt,
+                } => {
+                    if project_gen == self.project_gen {
+                        let cues = yuicut_core::srt::parse_srt(&srt);
+                        if cues.is_empty() {
+                            self.whisper_status =
+                                Some(self.t().whisper_status_empty.to_string());
+                        } else {
+                            let before = self.project.clone();
+                            let track_idx = self
+                                .project
+                                .tracks
+                                .iter()
+                                .position(|t| t.kind == TrackKind::Text && !t.locked)
+                                .unwrap_or_else(|| {
+                                    yuicut_core::insert_track_at(
+                                        &mut self.project,
+                                        0,
+                                        TrackKind::Text,
+                                    )
+                                });
+                            let mut inserted = 0usize;
+                            let spd = (speed as f64).max(0.01);
+                            for cue in &cues {
+                                let local_start = ((cue.start_us as f64 / spd).round() as TimeUs)
+                                    .clamp(0, clip_dur_us);
+                                let local_end = ((cue.end_us as f64 / spd).round() as TimeUs)
+                                    .clamp(0, clip_dur_us);
+                                if local_end <= local_start {
+                                    continue;
+                                }
+                                let mut style = TextStyle::title_center(&cue.text);
+                                style.pos_x = 0.5;
+                                style.pos_y = 0.88;
+                                style.font_size = 40.0;
+                                style.outline_width = 2.5;
+                                style.bg_enabled = false;
+
+                                let label = cue
+                                    .text
+                                    .lines()
+                                    .map(str::trim)
+                                    .find(|l| !l.is_empty())
+                                    .map(|l| {
+                                        let mut chars = l.chars();
+                                        let short: String = chars.by_ref().take(24).collect();
+                                        if chars.next().is_some() {
+                                            format!("{short}...")
+                                        } else {
+                                            short
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "Subtitle".to_string());
+
+                                let start_us = (clip_start_us + local_start).max(0);
+                                let dur = (local_end - local_start)
+                                    .max(yuicut_core::MIN_CLIP_DURATION_US);
+                                if yuicut_core::add_text_clip_to_track(
+                                    &mut self.project,
+                                    track_idx,
+                                    label,
+                                    style,
+                                    start_us,
+                                    dur,
+                                )
+                                .is_ok()
+                                {
+                                    inserted += 1;
+                                }
+                            }
+                            if inserted > 0 {
+                                self.history.push(before);
+                                self.mark_dirty();
+                                self.whisper_status =
+                                    Some(self.t().fmt_whisper_done(inserted));
+                            } else {
+                                self.project = before;
+                                self.whisper_status =
+                                    Some(self.t().whisper_status_empty.to_string());
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WhisperEvent::Failed {
+                    project_gen,
+                    message,
+                } => {
+                    if project_gen == self.project_gen {
+                        self.whisper_status = Some(message);
+                    }
+                    ctx.request_repaint();
+                }
+                WhisperEvent::Cancelled { project_gen } => {
+                    if project_gen == self.project_gen {
+                        self.whisper_status = None;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        } else if whisper_disconnected {
+            self.whisper_running = false;
+            self.whisper_rx = None;
+            self.whisper_cancel = None;
+        }
+
         // 2b. Periodic portable autosave (every 60s when dirty)
         self.tick_autosave();
 
@@ -1339,22 +1715,31 @@ impl YuiCutApp {
             let total = self.project.total_duration_us();
             if total <= 0 {
                 self.stop_playback();
-            } else if self.audio_player.is_ready() && self.all_video_streams_ready() {
-                let now = Instant::now();
-                let (anchor_t, anchor_us) =
-                    *self.playback_anchor.get_or_insert((now, self.playhead_us));
-                self.playhead_us = anchor_us + now.duration_since(anchor_t).as_micros() as TimeUs;
-                if self.playhead_us >= total {
-                    self.playhead_us = total;
-                    self.stop_playback();
-                } else {
-                    let fps = self.active_media_fps();
-                    let wait_ms = ((500.0 / fps).round() as u64).clamp(4, 16);
-                    ctx.request_repaint_after(Duration::from_millis(wait_ms));
-                }
             } else {
-                self.playback_anchor = None;
-                ctx.request_repaint_after(Duration::from_millis(4));
+                let ready = self.playback_anchor.is_some()
+                    || (self.audio_player.is_ready() && self.all_video_streams_ready());
+                if ready {
+                    let now = Instant::now();
+                    let (anchor_t, anchor_us) =
+                        *self.playback_anchor.get_or_insert((now, self.playhead_us));
+                    self.playhead_us =
+                        anchor_us + now.duration_since(anchor_t).as_micros() as TimeUs;
+                    self.live_playhead_us
+                        .store(self.playhead_us, Ordering::Relaxed);
+                    if self.playhead_us >= total {
+                        self.playhead_us = total;
+                        self.live_playhead_us
+                            .store(self.playhead_us, Ordering::Relaxed);
+                        self.stop_playback();
+                    } else {
+                        let fps = self.active_media_fps();
+                        let interval_ms = ((1000.0 / fps).round() as u64).clamp(8, 16);
+                        ctx.request_repaint_after(Duration::from_millis(interval_ms));
+                    }
+                } else {
+                    self.playback_anchor = None;
+                    ctx.request_repaint_after(Duration::from_millis(8));
+                }
             }
         }
     }
@@ -1613,6 +1998,9 @@ mod tests {
         assert!(from_empty.recent_projects.is_empty());
         assert!(from_empty.use_proxies);
         assert!(!from_empty.auto_proxy_over_1080p);
+        assert!(from_empty.whisper_cli_path.is_none());
+        assert!(from_empty.whisper_model_path.is_none());
+        assert_eq!(from_empty.whisper_language, "auto");
 
         // Save and load roundtrip
         let custom = persistence::AppPreferences {
@@ -1622,6 +2010,9 @@ mod tests {
             recent_projects: vec![PathBuf::from("proj_a.yuicut.json")],
             use_proxies: false,
             auto_proxy_over_1080p: true,
+            whisper_cli_path: Some(PathBuf::from("E:/bin/whisper-cli.exe")),
+            whisper_model_path: Some(PathBuf::from("E:/models/ggml-base.bin")),
+            whisper_language: "es".to_string(),
         };
         assert!(custom.save_to(&prefs_file));
         let loaded = persistence::AppPreferences::load_from(&prefs_file);

@@ -1,4 +1,6 @@
-use crate::state::{PreviewClipDrag, PreviewTextDrag, PreviewTextEdit, YuiCutApp};
+use crate::state::{
+    PreviewClipDrag, PreviewClipDragMode, PreviewTextDrag, PreviewTextEdit, YuiCutApp,
+};
 use crate::theme::{
     ACCENT_PURPLE, ACCENT_PURPLE_HOVER, ACCENT_PURPLE_LIGHT, BG_CARD, BG_DARKEST, BORDER_SUBTLE,
     TEXT_MUTED, TEXT_PRIMARY,
@@ -9,15 +11,100 @@ use egui::{
     RichText, Sense, Stroke, Vec2,
 };
 use yuicut_core::{
-    active_visual_clips_at, format_timecode, ClipContent, ClipTransform, TextStyle, TrackKind,
+    active_visual_clips_at, format_timecode, ActiveVisualClip, ClipContent, ClipTransform, Easing,
+    KeyframeProperty, TextAnimation, TextStyle, TimeUs, TrackKind, KEYFRAME_TIME_TOL_US,
 };
+
+struct VideoGizmo {
+    clip_id: uuid::Uuid,
+    corners: [Pos2; 4],
+    center: Pos2,
+    top_mid: Pos2,
+    rot_handle: Pos2,
+    scale: f32,
+    rotation_deg: f32,
+}
+
+fn compute_video_gizmo(
+    app: &YuiCutApp,
+    active_clips: &[ActiveVisualClip],
+    vp_rect: Rect,
+) -> Option<VideoGizmo> {
+    if app.is_playing {
+        return None;
+    }
+    let sel_id = app.selected_clip_id?;
+    let item = active_clips
+        .iter()
+        .rev()
+        .find(|c| c.clip.id == sel_id && c.track_kind == TrackKind::Video)?;
+    if app.project.tracks[item.track_index].locked {
+        return None;
+    }
+    let tex_size = app
+        .preview_textures
+        .get(&sel_id)
+        .and_then(|pt| pt.texture())
+        .map(|tex| tex.size_vec2())
+        .unwrap_or_else(|| {
+            Vec2::new(
+                app.project.width.max(1) as f32,
+                app.project.height.max(1) as f32,
+            )
+        });
+    let tr = item.clip.effective_transform_at(app.playhead_us);
+    let corners = transformed_quad_corners(vp_rect, tex_size, &tr);
+    let [tl, tr_c, br, _bl] = corners;
+    let center = Pos2::new((tl.x + br.x) * 0.5, (tl.y + br.y) * 0.5);
+    let top_mid = Pos2::new((tl.x + tr_c.x) * 0.5, (tl.y + tr_c.y) * 0.5);
+    let up_vec = top_mid - center;
+    let up_dir = if up_vec.length_sq() > 1e-4 {
+        up_vec.normalized()
+    } else {
+        Vec2::new(0.0, -1.0)
+    };
+    let rot_handle = top_mid + up_dir * 20.0;
+    Some(VideoGizmo {
+        clip_id: sel_id,
+        corners,
+        center,
+        top_mid,
+        rot_handle,
+        scale: tr.scale,
+        rotation_deg: tr.rotation_deg,
+    })
+}
 
 struct TextBoxLayout {
     clip_id: uuid::Uuid,
     track_index: usize,
     text_pos: Pos2,
     text_size: Vec2,
+    base_size: Vec2,
+    anim_y_off: f32,
     hit_rect: Rect,
+}
+
+fn eval_text_animation(style: &TextStyle, local_us: TimeUs, scale_factor: f32) -> (f32, f32, f32) {
+    let anim_us = style.effective_anim_in_us();
+    if style.animation_in != TextAnimation::None && local_us < anim_us {
+        let p = (local_us as f32 / anim_us as f32).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(2);
+        match style.animation_in {
+            TextAnimation::None => (1.0, 0.0, 1.0),
+            TextAnimation::Fade => (p, 0.0, 1.0),
+            TextAnimation::SlideUp => (p, (60.0 * scale_factor) * (1.0 - ease), 1.0),
+            TextAnimation::SlideDown => (p, -(60.0 * scale_factor) * (1.0 - ease), 1.0),
+            TextAnimation::Pop => {
+                let t1 = p - 1.0;
+                let overshoot = 1.0 + 1.5 * t1 * t1 * t1 + 0.5 * t1 * t1;
+                let sc = (0.72 + 0.28 * overshoot).clamp(0.5, 1.15);
+                (ease, (14.0 * scale_factor) * (1.0 - ease), sc)
+            }
+        }
+    } else {
+        (1.0, 0.0, 1.0)
+    }
 }
 
 fn transformed_quad_corners(
@@ -59,6 +146,7 @@ fn transformed_quad_corners(
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_text_box(
     painter: &egui::Painter,
     vp_rect: Rect,
@@ -67,14 +155,42 @@ fn measure_text_box(
     track_index: usize,
     style: &TextStyle,
     font_family: FontFamily,
+    local_us: TimeUs,
 ) -> TextBoxLayout {
-    let font_px = (style.font_size * scale_factor).max(10.0);
-    let font_id = FontId::new(font_px, font_family);
+    let (_anim_alpha, anim_y_off, anim_scale) =
+        eval_text_animation(style, local_us.max(0), scale_factor);
+    let base_font_px = (style.font_size * scale_factor).max(10.0);
+    let font_px = (base_font_px * anim_scale).max(6.0);
+    let font_id = FontId::new(font_px, font_family.clone());
     let galley = painter.layout_no_wrap(style.text.clone(), font_id, Color32::WHITE);
     let text_size = galley.size();
-    let x = vp_rect.left() + (vp_rect.width() - text_size.x) * style.pos_x.clamp(0.0, 1.0);
-    let y = vp_rect.top() + (vp_rect.height() - text_size.y) * style.pos_y.clamp(0.0, 1.0);
-    let text_pos = Pos2::new(x, y);
+    let (base_size, text_pos) = if (anim_scale - 1.0).abs() < 1e-4 {
+        let x = vp_rect.left() + (vp_rect.width() - text_size.x) * style.pos_x.clamp(0.0, 1.0);
+        let y = vp_rect.top()
+            + (vp_rect.height() - text_size.y) * style.pos_y.clamp(0.0, 1.0)
+            + anim_y_off;
+        (text_size, Pos2::new(x, y))
+    } else {
+        let base_galley = painter.layout_no_wrap(
+            style.text.clone(),
+            FontId::new(base_font_px, font_family),
+            Color32::WHITE,
+        );
+        let base_size = base_galley.size();
+        let base_cx = vp_rect.left()
+            + (vp_rect.width() - base_size.x) * style.pos_x.clamp(0.0, 1.0)
+            + base_size.x * 0.5;
+        let base_cy = vp_rect.top()
+            + (vp_rect.height() - base_size.y) * style.pos_y.clamp(0.0, 1.0)
+            + base_size.y * 0.5;
+        (
+            base_size,
+            Pos2::new(
+                base_cx - text_size.x * 0.5,
+                base_cy - text_size.y * 0.5 + anim_y_off,
+            ),
+        )
+    };
     let pad_box = (14.0 * scale_factor).max(4.0);
     let hit_pad = if style.bg_enabled { pad_box.max(6.0) } else { 6.0 };
     let hit_rect = Rect::from_min_size(text_pos, text_size).expand(hit_pad);
@@ -83,6 +199,8 @@ fn measure_text_box(
         track_index,
         text_pos,
         text_size,
+        base_size,
+        anim_y_off,
         hit_rect,
     }
 }
@@ -119,7 +237,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
 
         // Compute 16:9 (or project aspect) video viewport centered inside outer_rect
         let proj_aspect = app.project.width as f32 / app.project.height.max(1) as f32;
-        let pad = 12.0;
+        let pad = 28.0;
         let inner_w = (outer_rect.width() - pad * 2.0).max(64.0);
         let inner_h = (outer_rect.height() - pad * 2.0).max(64.0);
 
@@ -162,17 +280,25 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
 
         // 1. Handle pointer interaction for text inline-edit, text drag, and video/image clip drag
         let scale_factor = vp_rect.height() / 1080.0;
-        let (primary_pressed, primary_down, primary_double_clicked, latest_pos, hover_pos, shift) =
-            ctx.input(|i| {
-                (
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_down(),
-                    i.pointer.button_double_clicked(egui::PointerButton::Primary),
-                    i.pointer.latest_pos(),
-                    i.pointer.hover_pos(),
-                    i.modifiers.shift,
-                )
-            });
+        let (
+            primary_pressed,
+            primary_down,
+            primary_double_clicked,
+            latest_pos,
+            hover_pos,
+            shift,
+            alt,
+        ) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                i.pointer.latest_pos(),
+                i.pointer.hover_pos(),
+                i.modifiers.shift,
+                i.modifiers.alt,
+            )
+        });
 
         // Clear inline editor if clip is missing, locked, hidden at playhead, or playback starts
         if app.is_playing {
@@ -231,6 +357,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                             item.track_index,
                             style,
                             fam,
+                            (app.playhead_us - item.clip.timeline_start_us).max(0),
                         );
                         if layout.hit_rect.contains(pos) {
                             hit = Some(layout);
@@ -255,77 +382,116 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             }
         }
 
+        let gizmo_before = compute_video_gizmo(app, &active_clips, vp_rect);
+
         if primary_pressed
             && !primary_double_clicked
             && !just_started_editing
             && app.editing_preview_text.is_none()
             && !ctx.memory(|m| m.any_popup_open())
             && !modal_open
-            && vp_resp.is_pointer_button_down_on()
         {
             if let Some(pos) = latest_pos {
-                let mut hit: Option<TextBoxLayout> = None;
-                for item in active_clips.iter().rev() {
-                    if item.track_kind != TrackKind::Text {
-                        continue;
-                    }
-                    let ClipContent::Text(style) = &item.clip.content else {
-                        continue;
-                    };
-                    if style.text.is_empty() {
-                        continue;
-                    }
-                    let fam = text_font_families
-                        .get(&item.clip.id)
-                        .cloned()
-                        .unwrap_or(FontFamily::Proportional);
-                    let layout = measure_text_box(
-                        &vp_painter,
-                        vp_rect,
-                        scale_factor,
-                        item.clip.id,
-                        item.track_index,
-                        style,
-                        fam,
-                    );
-                    if layout.hit_rect.contains(pos) {
-                        hit = Some(layout);
-                        break;
-                    }
-                }
-                if let Some(layout) = hit {
-                    app.select_single_clip(layout.clip_id);
-                    app.preview_clip_drag = None;
-                    if !app.project.tracks[layout.track_index].locked {
-                        app.preview_text_drag = Some(PreviewTextDrag {
-                            clip_id: layout.clip_id,
-                            grab_offset: pos - layout.text_pos,
-                            snapshot_pushed: false,
-                        });
-                    }
-                } else if let Some(sel_id) = app.selected_clip_id {
-                    // Drag selected video/image clip when clicking outside text overlays
-                    if let Some(item) = active_clips
-                        .iter()
-                        .rev()
-                        .find(|c| c.clip.id == sel_id && c.track_kind == TrackKind::Video)
-                    {
-                        if !app.project.tracks[item.track_index].locked {
+                let mut handled_gizmo = false;
+                if outer_rect.contains(pos) {
+                    if let Some(ref g) = gizmo_before {
+                        if (pos - g.rot_handle).length() <= 9.0 {
+                            app.preview_text_drag = None;
                             app.preview_clip_drag = Some(PreviewClipDrag {
-                                clip_id: sel_id,
+                                clip_id: g.clip_id,
                                 start_mouse: pos,
-                                start_pos_x: item.clip.transform.pos_x,
-                                start_pos_y: item.clip.transform.pos_y,
+                                mode: PreviewClipDragMode::Rotate {
+                                    start_angle: (pos.y - g.center.y).atan2(pos.x - g.center.x),
+                                    start_rotation_deg: g.rotation_deg,
+                                },
                                 snapshot_pushed: false,
                             });
+                            handled_gizmo = true;
+                        } else if g.corners.iter().any(|&c| (pos - c).length() <= 8.0) {
+                            app.preview_text_drag = None;
+                            app.preview_clip_drag = Some(PreviewClipDrag {
+                                clip_id: g.clip_id,
+                                start_mouse: pos,
+                                mode: PreviewClipDragMode::Scale {
+                                    start_dist: (pos - g.center).length().max(4.0),
+                                    start_scale: g.scale,
+                                },
+                                snapshot_pushed: false,
+                            });
+                            handled_gizmo = true;
+                        }
+                    }
+                }
+
+                if !handled_gizmo && vp_resp.is_pointer_button_down_on() {
+                    let mut hit: Option<TextBoxLayout> = None;
+                    for item in active_clips.iter().rev() {
+                        if item.track_kind != TrackKind::Text {
+                            continue;
+                        }
+                        let ClipContent::Text(style) = &item.clip.content else {
+                            continue;
+                        };
+                        if style.text.is_empty() {
+                            continue;
+                        }
+                        let fam = text_font_families
+                            .get(&item.clip.id)
+                            .cloned()
+                            .unwrap_or(FontFamily::Proportional);
+                        let layout = measure_text_box(
+                            &vp_painter,
+                            vp_rect,
+                            scale_factor,
+                            item.clip.id,
+                            item.track_index,
+                            style,
+                            fam,
+                            (app.playhead_us - item.clip.timeline_start_us).max(0),
+                        );
+                        if layout.hit_rect.contains(pos) {
+                            hit = Some(layout);
+                            break;
+                        }
+                    }
+                    if let Some(layout) = hit {
+                        app.select_single_clip(layout.clip_id);
+                        app.preview_clip_drag = None;
+                        if !app.project.tracks[layout.track_index].locked {
+                            app.preview_text_drag = Some(PreviewTextDrag {
+                                clip_id: layout.clip_id,
+                                grab_offset: pos - layout.text_pos,
+                                snapshot_pushed: false,
+                            });
+                        }
+                    } else if let Some(sel_id) = app.selected_clip_id {
+                        // Drag selected video/image clip when clicking outside text overlays
+                        if let Some(item) = active_clips
+                            .iter()
+                            .rev()
+                            .find(|c| c.clip.id == sel_id && c.track_kind == TrackKind::Video)
+                        {
+                            if !app.project.tracks[item.track_index].locked {
+                                let eff_tr = item.clip.effective_transform_at(app.playhead_us);
+                                app.preview_clip_drag = Some(PreviewClipDrag {
+                                    clip_id: sel_id,
+                                    start_mouse: pos,
+                                    mode: PreviewClipDragMode::Move {
+                                        start_pos_x: eff_tr.pos_x,
+                                        start_pos_y: eff_tr.pos_y,
+                                    },
+                                    snapshot_pushed: false,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
 
-        let mut drag_snap_v = false;
-        let mut drag_snap_h = false;
+        const SNAP_FRACS: [f32; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
+        let mut snap_guide_x: Option<f32> = None;
+        let mut snap_guide_y: Option<f32> = None;
         let mut drag_tooltip: Option<(Pos2, String)> = None;
 
         if primary_down {
@@ -348,38 +514,57 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 ti,
                                 style,
                                 fam,
+                                (app.playhead_us - clip.timeline_start_us).max(0),
                             );
-                            Some(layout.text_size)
+                            Some((layout.text_size, layout.base_size, layout.anim_y_off))
                         } else {
                             None
                         }
                     });
-                    if let Some(text_size) = drag_info {
+                    if let Some((text_size, base_size, anim_y_off)) = drag_info {
                         if !drag.snapshot_pushed {
                             app.push_undo_snapshot();
                             drag.snapshot_pushed = true;
                         }
                         let desired = pos - drag.grab_offset;
-                        let mut new_x = if vp_rect.width() > text_size.x + 1.0 {
-                            ((desired.x - vp_rect.left()) / (vp_rect.width() - text_size.x))
-                                .clamp(0.0, 1.0)
+                        let base_x = desired.x - (base_size.x - text_size.x) * 0.5;
+                        let base_y = desired.y - anim_y_off - (base_size.y - text_size.y) * 0.5;
+                        let mut new_x = if vp_w > base_size.x + 1.0 {
+                            ((base_x - vp_rect.left()) / (vp_w - base_size.x)).clamp(0.0, 1.0)
                         } else {
                             0.5
                         };
-                        let mut new_y = if vp_rect.height() > text_size.y + 1.0 {
-                            ((desired.y - vp_rect.top()) / (vp_rect.height() - text_size.y))
-                                .clamp(0.0, 1.0)
+                        let mut new_y = if vp_h > base_size.y + 1.0 {
+                            ((base_y - vp_rect.top()) / (vp_h - base_size.y)).clamp(0.0, 1.0)
                         } else {
                             0.5
                         };
-                        if app.snap_enabled && !shift {
-                            if (new_x - 0.5).abs() < 0.015 {
-                                new_x = 0.5;
-                                drag_snap_v = true;
+                        if app.snap_enabled && !alt {
+                            if vp_w > base_size.x + 1.0 {
+                                let text_center_x =
+                                    vp_rect.left() + (vp_w - base_size.x) * new_x + base_size.x * 0.5;
+                                for f in SNAP_FRACS {
+                                    if (text_center_x - (vp_rect.left() + vp_w * f)).abs() <= 6.0 {
+                                        new_x = ((vp_w * f - base_size.x * 0.5)
+                                            / (vp_w - base_size.x))
+                                            .clamp(0.0, 1.0);
+                                        snap_guide_x = Some(f);
+                                        break;
+                                    }
+                                }
                             }
-                            if (new_y - 0.5).abs() < 0.015 {
-                                new_y = 0.5;
-                                drag_snap_h = true;
+                            if vp_h > base_size.y + 1.0 {
+                                let text_center_y =
+                                    vp_rect.top() + (vp_h - base_size.y) * new_y + base_size.y * 0.5;
+                                for f in SNAP_FRACS {
+                                    if (text_center_y - (vp_rect.top() + vp_h * f)).abs() <= 6.0 {
+                                        new_y = ((vp_h * f - base_size.y * 0.5)
+                                            / (vp_h - base_size.y))
+                                            .clamp(0.0, 1.0);
+                                        snap_guide_y = Some(f);
+                                        break;
+                                    }
+                                }
                             }
                         }
                         if let Some((_, clip_mut)) = app.project.find_clip_mut(drag.clip_id) {
@@ -397,37 +582,203 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                 }
             } else if let Some(mut cdrag) = app.preview_clip_drag.take() {
                 if let Some(pos) = latest_pos {
-                    let can_drag = app
-                        .project
-                        .find_clip(cdrag.clip_id)
-                        .is_some_and(|(ti, _)| !app.project.tracks[ti].locked);
-                    if can_drag {
+                    let clip_center = app.project.find_clip(cdrag.clip_id).and_then(|(ti, c)| {
+                        if app.project.tracks[ti].locked {
+                            return None;
+                        }
+                        let eff_tr = c.effective_transform_at(app.playhead_us);
+                        Some(Pos2::new(
+                            vp_rect.center().x + eff_tr.pos_x.clamp(-1.0, 1.0) * vp_w,
+                            vp_rect.center().y + eff_tr.pos_y.clamp(-1.0, 1.0) * vp_h,
+                        ))
+                    });
+                    if let Some(center) = clip_center {
                         let delta = pos - cdrag.start_mouse;
                         if !cdrag.snapshot_pushed && delta.length() > 1.5 {
                             app.push_undo_snapshot();
                             cdrag.snapshot_pushed = true;
                         }
-                        let mut new_x = (cdrag.start_pos_x + delta.x / vp_w.max(1.0)).clamp(-1.0, 1.0);
-                        let mut new_y = (cdrag.start_pos_y + delta.y / vp_h.max(1.0)).clamp(-1.0, 1.0);
-                        if app.snap_enabled && !shift {
-                            if new_x.abs() < 0.015 {
-                                new_x = 0.0;
-                                drag_snap_v = true;
+                        match cdrag.mode {
+                            PreviewClipDragMode::Move {
+                                start_pos_x,
+                                start_pos_y,
+                            } => {
+                                let mut new_x =
+                                    (start_pos_x + delta.x / vp_w.max(1.0)).clamp(-1.0, 1.0);
+                                let mut new_y =
+                                    (start_pos_y + delta.y / vp_h.max(1.0)).clamp(-1.0, 1.0);
+                                if app.snap_enabled && !alt {
+                                    let center_px_x = vp_rect.left() + (0.5 + new_x) * vp_w;
+                                    for f in SNAP_FRACS {
+                                        if (center_px_x - (vp_rect.left() + vp_w * f)).abs() <= 6.0
+                                        {
+                                            new_x = f - 0.5;
+                                            snap_guide_x = Some(f);
+                                            break;
+                                        }
+                                    }
+                                    let center_px_y = vp_rect.top() + (0.5 + new_y) * vp_h;
+                                    for f in SNAP_FRACS {
+                                        if (center_px_y - (vp_rect.top() + vp_h * f)).abs() <= 6.0
+                                        {
+                                            new_y = f - 0.5;
+                                            snap_guide_y = Some(f);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some((_, clip_mut)) = app.project.find_clip_mut(cdrag.clip_id)
+                                {
+                                    let local_us = (app.playhead_us - clip_mut.timeline_start_us)
+                                        .clamp(0, clip_mut.duration_us.max(0));
+                                    if !clip_mut.keyframes.track(KeyframeProperty::PosX).is_empty() {
+                                        let easing = clip_mut
+                                            .keyframes
+                                            .has_keyframe_near(
+                                                KeyframeProperty::PosX,
+                                                local_us,
+                                                KEYFRAME_TIME_TOL_US,
+                                            )
+                                            .map(|i| {
+                                                clip_mut.keyframes.track(KeyframeProperty::PosX)[i]
+                                                    .easing
+                                            })
+                                            .unwrap_or(Easing::Linear);
+                                        clip_mut.keyframes.set_keyframe(
+                                            KeyframeProperty::PosX,
+                                            local_us,
+                                            new_x,
+                                            easing,
+                                        );
+                                    } else {
+                                        clip_mut.transform.pos_x = new_x;
+                                    }
+                                    if !clip_mut.keyframes.track(KeyframeProperty::PosY).is_empty() {
+                                        let easing = clip_mut
+                                            .keyframes
+                                            .has_keyframe_near(
+                                                KeyframeProperty::PosY,
+                                                local_us,
+                                                KEYFRAME_TIME_TOL_US,
+                                            )
+                                            .map(|i| {
+                                                clip_mut.keyframes.track(KeyframeProperty::PosY)[i]
+                                                    .easing
+                                            })
+                                            .unwrap_or(Easing::Linear);
+                                        clip_mut.keyframes.set_keyframe(
+                                            KeyframeProperty::PosY,
+                                            local_us,
+                                            new_y,
+                                            easing,
+                                        );
+                                    } else {
+                                        clip_mut.transform.pos_y = new_y;
+                                    }
+                                }
+                                if cdrag.snapshot_pushed {
+                                    drag_tooltip = Some((
+                                        pos,
+                                        format!(
+                                            "X: {:+.0}% · Y: {:+.0}%",
+                                            new_x * 100.0,
+                                            new_y * 100.0
+                                        ),
+                                    ));
+                                }
                             }
-                            if new_y.abs() < 0.015 {
-                                new_y = 0.0;
-                                drag_snap_h = true;
+                            PreviewClipDragMode::Scale {
+                                start_dist,
+                                start_scale,
+                            } => {
+                                let new_scale = (start_scale
+                                    * ((pos - center).length() / start_dist.max(4.0)))
+                                .clamp(0.1, 4.0);
+                                if let Some((_, clip_mut)) = app.project.find_clip_mut(cdrag.clip_id)
+                                {
+                                    let local_us = (app.playhead_us - clip_mut.timeline_start_us)
+                                        .clamp(0, clip_mut.duration_us.max(0));
+                                    if !clip_mut.keyframes.track(KeyframeProperty::Scale).is_empty()
+                                    {
+                                        let easing = clip_mut
+                                            .keyframes
+                                            .has_keyframe_near(
+                                                KeyframeProperty::Scale,
+                                                local_us,
+                                                KEYFRAME_TIME_TOL_US,
+                                            )
+                                            .map(|i| {
+                                                clip_mut.keyframes.track(KeyframeProperty::Scale)[i]
+                                                    .easing
+                                            })
+                                            .unwrap_or(Easing::Linear);
+                                        clip_mut.keyframes.set_keyframe(
+                                            KeyframeProperty::Scale,
+                                            local_us,
+                                            new_scale,
+                                            easing,
+                                        );
+                                    } else {
+                                        clip_mut.transform.scale = new_scale;
+                                    }
+                                }
+                                if cdrag.snapshot_pushed {
+                                    drag_tooltip =
+                                        Some((pos, format!("{:.0}%", new_scale * 100.0)));
+                                }
                             }
-                        }
-                        if let Some((_, clip_mut)) = app.project.find_clip_mut(cdrag.clip_id) {
-                            clip_mut.transform.pos_x = new_x;
-                            clip_mut.transform.pos_y = new_y;
-                        }
-                        if cdrag.snapshot_pushed {
-                            drag_tooltip = Some((
-                                pos,
-                                format!("X: {:+.0}% · Y: {:+.0}%", new_x * 100.0, new_y * 100.0),
-                            ));
+                            PreviewClipDragMode::Rotate {
+                                start_angle,
+                                start_rotation_deg,
+                            } => {
+                                let cur_angle =
+                                    (pos.y - center.y).atan2(pos.x - center.x);
+                                let mut deg =
+                                    start_rotation_deg + (cur_angle - start_angle).to_degrees();
+                                if shift {
+                                    deg = (deg / 15.0).round() * 15.0;
+                                }
+                                deg = (deg + 180.0).rem_euclid(360.0) - 180.0;
+                                if deg.abs() < 1e-4 {
+                                    deg = 0.0;
+                                }
+                                if let Some((_, clip_mut)) = app.project.find_clip_mut(cdrag.clip_id)
+                                {
+                                    let local_us = (app.playhead_us - clip_mut.timeline_start_us)
+                                        .clamp(0, clip_mut.duration_us.max(0));
+                                    if !clip_mut
+                                        .keyframes
+                                        .track(KeyframeProperty::Rotation)
+                                        .is_empty()
+                                    {
+                                        let easing = clip_mut
+                                            .keyframes
+                                            .has_keyframe_near(
+                                                KeyframeProperty::Rotation,
+                                                local_us,
+                                                KEYFRAME_TIME_TOL_US,
+                                            )
+                                            .map(|i| {
+                                                clip_mut
+                                                    .keyframes
+                                                    .track(KeyframeProperty::Rotation)[i]
+                                                    .easing
+                                            })
+                                            .unwrap_or(Easing::Linear);
+                                        clip_mut.keyframes.set_keyframe(
+                                            KeyframeProperty::Rotation,
+                                            local_us,
+                                            deg,
+                                            easing,
+                                        );
+                                    } else {
+                                        clip_mut.transform.rotation_deg = deg;
+                                    }
+                                }
+                                if cdrag.snapshot_pushed {
+                                    drag_tooltip = Some((pos, format!("{deg:.0}°")));
+                                }
+                            }
                         }
                         app.preview_clip_drag = Some(cdrag);
                     }
@@ -461,8 +812,8 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             }
             let alpha = (eff_a * 255.0).round() as u8;
             let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-            let tr = &item.clip.transform;
-            let corners = transformed_quad_corners(vp_rect, tex.size_vec2(), tr);
+            let tr = item.clip.effective_transform_at(app.playhead_us);
+            let corners = transformed_quad_corners(vp_rect, tex.size_vec2(), &tr);
 
             let (cl, cr, ct, cb) = tr.clamped_crop();
             let (u0, u1) = if tr.flip_h { (1.0 - cr, cl) } else { (cl, 1.0 - cr) };
@@ -485,37 +836,6 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             vp_painter.add(mesh);
-
-            let is_dragging_clip = app
-                .preview_clip_drag
-                .as_ref()
-                .is_some_and(|d| d.clip_id == item.clip.id);
-            let is_selected_clip = app.selected_clip_id == Some(item.clip.id);
-            if !app.is_playing
-                && (is_dragging_clip || (is_selected_clip && !tr.is_identity()))
-            {
-                let stroke = Stroke::new(1.5_f32, ACCENT_PURPLE_LIGHT);
-                vp_painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
-            }
-        }
-
-        if drag_snap_v {
-            vp_painter.line_segment(
-                [
-                    Pos2::new(vp_rect.center().x, vp_rect.top()),
-                    Pos2::new(vp_rect.center().x, vp_rect.bottom()),
-                ],
-                Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
-            );
-        }
-        if drag_snap_h {
-            vp_painter.line_segment(
-                [
-                    Pos2::new(vp_rect.left(), vp_rect.center().y),
-                    Pos2::new(vp_rect.right(), vp_rect.center().y),
-                ],
-                Stroke::new(1.0_f32, ACCENT_PURPLE_LIGHT),
-            );
         }
 
         // 3. Render advanced Text / Title overlays (font, shadow, 8-offset outline, background, live fades)
@@ -553,13 +873,18 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             if style.text.is_empty() {
                 continue;
             }
-            let eff_a = item.effective_opacity.clamp(0.0, 1.0);
-            let font_px = (style.font_size * scale_factor).max(10.0);
+            let local_us = (app.playhead_us - item.clip.timeline_start_us).max(0);
+            let (anim_alpha, anim_y_off, anim_scale) =
+                eval_text_animation(style, local_us, scale_factor);
+
+            let eff_a = (item.effective_opacity * anim_alpha).clamp(0.0, 1.0);
+            let base_font_px = (style.font_size * scale_factor).max(10.0);
+            let font_px = (base_font_px * anim_scale).max(6.0);
             let fam = text_font_families
                 .get(&item.clip.id)
                 .cloned()
                 .unwrap_or(FontFamily::Proportional);
-            let font_id = FontId::new(font_px, fam);
+            let font_id = FontId::new(font_px, fam.clone());
             let text_alpha = ((style.color[3] as f32) * eff_a).round() as u8;
             let text_color = Color32::from_rgba_unmultiplied(
                 style.color[0],
@@ -579,7 +904,11 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                     oa,
                 );
                 let og = vp_painter.layout_no_wrap(style.text.clone(), font_id.clone(), oc);
-                (Some(og), (style.outline_width * scale_factor).max(1.0), oc)
+                (
+                    Some(og),
+                    (style.outline_width * scale_factor * anim_scale).max(1.0),
+                    oc,
+                )
             } else {
                 (None, 0.0, Color32::TRANSPARENT)
             };
@@ -594,17 +923,39 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                 );
                 let sg = vp_painter.layout_no_wrap(style.text.clone(), font_id, sc);
                 let off = Vec2::new(
-                    style.shadow_offset[0] * scale_factor,
-                    style.shadow_offset[1] * scale_factor,
+                    style.shadow_offset[0] * scale_factor * anim_scale,
+                    style.shadow_offset[1] * scale_factor * anim_scale,
                 );
                 (Some(sg), off, sc)
             } else {
                 (None, Vec2::ZERO, Color32::TRANSPARENT)
             };
 
-            let x = vp_rect.left() + (vp_rect.width() - text_size.x) * style.pos_x.clamp(0.0, 1.0);
-            let y = vp_rect.top() + (vp_rect.height() - text_size.y) * style.pos_y.clamp(0.0, 1.0);
-            let text_pos = Pos2::new(x, y);
+            let text_pos = if (anim_scale - 1.0).abs() < 1e-4 {
+                let x =
+                    vp_rect.left() + (vp_rect.width() - text_size.x) * style.pos_x.clamp(0.0, 1.0);
+                let y = vp_rect.top()
+                    + (vp_rect.height() - text_size.y) * style.pos_y.clamp(0.0, 1.0)
+                    + anim_y_off;
+                Pos2::new(x, y)
+            } else {
+                let base_galley = vp_painter.layout_no_wrap(
+                    style.text.clone(),
+                    FontId::new(base_font_px, fam),
+                    Color32::WHITE,
+                );
+                let base_size = base_galley.size();
+                let base_cx = vp_rect.left()
+                    + (vp_rect.width() - base_size.x) * style.pos_x.clamp(0.0, 1.0)
+                    + base_size.x * 0.5;
+                let base_cy = vp_rect.top()
+                    + (vp_rect.height() - base_size.y) * style.pos_y.clamp(0.0, 1.0)
+                    + base_size.y * 0.5;
+                Pos2::new(
+                    base_cx - text_size.x * 0.5,
+                    base_cy - text_size.y * 0.5 + anim_y_off,
+                )
+            };
             let hit_pad = if style.bg_enabled { pad_box.max(6.0) } else { 6.0 };
             let hit_rect = Rect::from_min_size(text_pos, text_size).expand(hit_pad);
             measured_texts.push(MeasuredTextOverlay {
@@ -614,7 +965,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                 text_size,
                 hit_rect,
                 pad_box,
-                effective_opacity: item.effective_opacity,
+                effective_opacity: eff_a,
                 bg_enabled: style.bg_enabled,
                 bg_color: style.bg_color,
                 text_color,
@@ -715,6 +1066,52 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
             }
         }
 
+        // 3b. Magnetic snap guides & interactive video gizmo overlay
+        let guide_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(168, 130, 255, 190));
+        if let Some(fx) = snap_guide_x {
+            let gx = vp_rect.left() + vp_w * fx;
+            vp_painter.line_segment(
+                [Pos2::new(gx, vp_rect.top()), Pos2::new(gx, vp_rect.bottom())],
+                guide_stroke,
+            );
+        }
+        if let Some(fy) = snap_guide_y {
+            let gy = vp_rect.top() + vp_h * fy;
+            vp_painter.line_segment(
+                [Pos2::new(vp_rect.left(), gy), Pos2::new(vp_rect.right(), gy)],
+                guide_stroke,
+            );
+        }
+
+        let gizmo_after = compute_video_gizmo(app, &active_clips, vp_rect);
+        if let Some(ref g) = gizmo_after {
+            let gizmo_painter = painter.with_clip_rect(outer_rect);
+            gizmo_painter.add(egui::Shape::closed_line(
+                g.corners.to_vec(),
+                Stroke::new(1.5_f32, ACCENT_PURPLE_LIGHT),
+            ));
+            gizmo_painter.line_segment(
+                [g.top_mid, g.rot_handle],
+                Stroke::new(1.2_f32, ACCENT_PURPLE_LIGHT),
+            );
+            for &corner in &g.corners {
+                let c_rect = Rect::from_center_size(corner, Vec2::splat(7.0));
+                gizmo_painter.rect_filled(c_rect, CornerRadius::same(1), Color32::WHITE);
+                gizmo_painter.rect_stroke(
+                    c_rect,
+                    CornerRadius::same(1),
+                    Stroke::new(1.5_f32, ACCENT_PURPLE_LIGHT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            gizmo_painter.circle_filled(g.rot_handle, 5.0, Color32::WHITE);
+            gizmo_painter.circle_stroke(
+                g.rot_handle,
+                5.0,
+                Stroke::new(1.5_f32, ACCENT_PURPLE_LIGHT),
+            );
+        }
+
         if let Some((pos, label)) = drag_tooltip {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             let tip_painter = ctx.layer_painter(egui::LayerId::new(
@@ -739,9 +1136,40 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                 galley,
                 TEXT_PRIMARY,
             );
-        } else if let Some((_, locked)) = hovered_text {
-            if !locked && !app.is_playing {
-                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        } else if app.preview_text_drag.is_none()
+            && app.preview_clip_drag.is_none()
+            && editing_clip_id.is_none()
+            && !app.is_playing
+        {
+            let mut cursor_set = false;
+            if let (Some(ref g), Some(hp)) = (&gizmo_after, hover_pos) {
+                if outer_rect.contains(hp) {
+                    if (hp - g.rot_handle).length() <= 9.0 {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        cursor_set = true;
+                    } else if (hp - g.corners[0]).length() <= 8.0
+                        || (hp - g.corners[2]).length() <= 8.0
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                        cursor_set = true;
+                    } else if (hp - g.corners[1]).length() <= 8.0
+                        || (hp - g.corners[3]).length() <= 8.0
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNeSw);
+                        cursor_set = true;
+                    }
+                }
+            }
+            if !cursor_set {
+                if let Some((_, locked)) = hovered_text {
+                    if !locked {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                } else if gizmo_after.is_some()
+                    && hover_pos.is_some_and(|hp| vp_rect.contains(hp))
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::Move);
+                }
             }
         }
 
@@ -749,12 +1177,12 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
         if let Some(mut edit) = app.editing_preview_text.take() {
             let clip_style = app.project.find_clip(edit.clip_id).and_then(|(ti, clip)| {
                 if let ClipContent::Text(style) = &clip.content {
-                    Some((ti, style.clone()))
+                    Some((ti, clip.timeline_start_us, style.clone()))
                 } else {
                     None
                 }
             });
-            if let Some((ti, style)) = clip_style {
+            if let Some((ti, clip_start_us, style)) = clip_style {
                 let fam = text_font_families
                     .get(&edit.clip_id)
                     .cloned()
@@ -771,6 +1199,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                     ti,
                     &measure_style,
                     fam.clone(),
+                    (app.playhead_us - clip_start_us).max(0),
                 );
                 let font_px = (style.font_size * scale_factor).max(12.0);
                 let bounds = vp_rect.shrink(4.0);
@@ -933,6 +1362,7 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                             .max_rect(row_rect),
                     );
                     right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let prev_max_w = app.preview_max_width;
                             egui::ComboBox::from_id_salt("preview_res")
                                 .width(126.0)
                                 .selected_text(match app.preview_max_width {
@@ -963,6 +1393,9 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                         t.preview_res_opt_orig,
                                     );
                                 });
+                            if app.preview_max_width != prev_max_w {
+                                app.on_preview_resolution_changed(ctx);
+                            }
 
                             ui.add_space(8.0);
                             let display_frac = if app.preview_muted {
@@ -1159,28 +1592,48 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                 }
 
                 // Center zone: Playback buttons centered under the preview viewport
-                let center_id = egui::Id::new("preview_transport_center_w");
-                let prev_w = ctx.data(|d| d.get_temp::<f32>(center_id)).unwrap_or(280.0);
-                let left_bound = time_right_x + 12.0;
-                let right_bound = (right_left_x - 12.0).max(left_bound);
-                let max_center_w = (right_bound - left_bound).max(1.0);
+                let left_bound = time_right_x + 8.0;
+                let right_bound = (right_left_x - 8.0).max(left_bound);
+                let max_center_w = (right_bound - left_bound).max(0.0);
+                let show_skip = max_center_w >= 290.0;
+                let show_step = max_center_w >= 175.0;
+                let compact_spacing = max_center_w < 235.0;
+                let center_id = egui::Id::new((
+                    "preview_transport_center_w",
+                    show_skip,
+                    show_step,
+                    compact_spacing,
+                ));
+                let default_w = if show_skip {
+                    280.0
+                } else if show_step {
+                    210.0
+                } else {
+                    140.0
+                };
+                let prev_w = ctx.data(|d| d.get_temp::<f32>(center_id)).unwrap_or(default_w);
                 let effective_w = prev_w.min(max_center_w);
                 let max_left = (right_bound - effective_w).max(left_bound);
                 let center_left =
                     (vp_rect.center().x - effective_w * 0.5).clamp(left_bound, max_left);
-                let center_rect = Rect::from_min_size(
+                let center_rect = Rect::from_min_max(
                     Pos2::new(center_left, row_rect.top()),
-                    Vec2::new((right_bound - center_left).max(effective_w), bar_h),
+                    Pos2::new(right_bound, row_rect.bottom()),
                 );
-                let measured_w = {
+                let measured_w = if max_center_w > 1.0 {
                     let mut center_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .id_salt("transport_center_buttons")
                             .max_rect(center_rect),
                     );
+                    center_ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
+                    if compact_spacing {
+                        center_ui.spacing_mut().item_spacing.x = 3.0;
+                    }
                     let inner_resp = center_ui.horizontal_centered(|ui| {
-                            let btn_sz = Vec2::new(28.0, 26.0);
-                            if icon_button(
+                        let btn_sz = Vec2::new(28.0, 26.0);
+                        if show_skip
+                            && icon_button(
                                 ui,
                                 Icon::SkipBack,
                                 btn_sz,
@@ -1190,14 +1643,15 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 t.preview_skip_back,
                             )
                             .clicked()
-                            {
-                                app.stop_playback();
-                                app.playhead_us = 0;
-                            }
+                        {
+                            app.stop_playback();
+                            app.playhead_us = 0;
+                        }
 
-                            let frame_us =
-                                (1_000_000.0 / app.active_media_fps().max(1.0)).round() as i64;
-                            if icon_button(
+                        let frame_us =
+                            (1_000_000.0 / app.active_media_fps().max(1.0)).round() as i64;
+                        if show_step
+                            && icon_button(
                                 ui,
                                 Icon::StepBack,
                                 btn_sz,
@@ -1207,32 +1661,33 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 t.preview_step_back_tip,
                             )
                             .clicked()
-                            {
-                                app.stop_playback();
-                                app.playhead_us = (app.playhead_us - frame_us).max(0);
-                            }
+                        {
+                            app.stop_playback();
+                            app.playhead_us = (app.playhead_us - frame_us).max(0);
+                        }
 
-                            let (play_icon, play_label) = if app.is_playing {
-                                (Icon::Pause, t.preview_pause)
-                            } else {
-                                (Icon::Play, t.preview_play)
-                            };
-                            if icon_text_button(ui, play_icon, play_label, true, false, true)
-                                .on_hover_text(t.preview_play_tip)
-                                .clicked()
-                            {
-                                app.toggle_playback();
-                            }
+                        let (play_icon, play_label) = if app.is_playing {
+                            (Icon::Pause, t.preview_pause)
+                        } else {
+                            (Icon::Play, t.preview_play)
+                        };
+                        if icon_text_button(ui, play_icon, play_label, true, false, true)
+                            .on_hover_text(t.preview_play_tip)
+                            .clicked()
+                        {
+                            app.toggle_playback();
+                        }
 
-                            if icon_text_button(ui, Icon::Stop, t.preview_stop, true, false, false)
-                                .on_hover_text(t.preview_stop_tip)
-                                .clicked()
-                            {
-                                app.stop_playback();
-                                app.playhead_us = 0;
-                            }
+                        if icon_text_button(ui, Icon::Stop, t.preview_stop, true, false, false)
+                            .on_hover_text(t.preview_stop_tip)
+                            .clicked()
+                        {
+                            app.stop_playback();
+                            app.playhead_us = 0;
+                        }
 
-                            if icon_button(
+                        if show_step
+                            && icon_button(
                                 ui,
                                 Icon::StepForward,
                                 btn_sz,
@@ -1242,12 +1697,13 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 t.preview_step_forward_tip,
                             )
                             .clicked()
-                            {
-                                app.stop_playback();
-                                app.playhead_us += frame_us;
-                            }
+                        {
+                            app.stop_playback();
+                            app.playhead_us += frame_us;
+                        }
 
-                            if icon_button(
+                        if show_skip
+                            && icon_button(
                                 ui,
                                 Icon::SkipForward,
                                 btn_sz,
@@ -1257,12 +1713,14 @@ pub fn show_preview_panel(app: &mut YuiCutApp, ui: &mut egui::Ui, ctx: &Context)
                                 t.preview_skip_forward,
                             )
                             .clicked()
-                            {
-                                app.stop_playback();
-                                app.playhead_us = total_us;
-                            }
-                        });
+                        {
+                            app.stop_playback();
+                            app.playhead_us = total_us;
+                        }
+                    });
                     inner_resp.response.rect.width()
+                } else {
+                    0.0
                 };
                 if measured_w > 1.0 && (measured_w - prev_w).abs() > 1.0 {
                     ctx.data_mut(|d| d.insert_temp(center_id, measured_w));

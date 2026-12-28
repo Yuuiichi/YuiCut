@@ -8,6 +8,7 @@ use crate::state::YuiCutApp;
 use crate::theme::*;
 use egui::{Align2, Context, CornerRadius, FontId, Frame, Pos2, Rect, Sense, Stroke, TopBottomPanel, Vec2};
 use geometry::*;
+pub(crate) use geometry::y_to_track_index;
 use yuicut_core::*;
 
 pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
@@ -102,6 +103,8 @@ pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
             }
 
             let base_y = tracks_rect.top() - app.scroll_y_px;
+            app.timeline_tracks_rect = Some(tracks_rect);
+            app.timeline_base_y = base_y;
 
             let painter = ui.painter_at(full_rect);
             painter.rect_filled(full_rect, CornerRadius::same(4), BG_DARKEST);
@@ -201,5 +204,32 @@ pub fn show_timeline_panel(app: &mut YuiCutApp, ctx: &Context) {
 
             let any_header_btn_hovered = tracks::draw_tracks_and_clips(app, ui, ctx, &painter, full_rect, tracks_rect, base_y, px_per_us, scroll_x, hover_pos, &time_to_x, &x_to_time);
             interaction::handle_interactions_and_overlays(app, ui, ctx, &painter, &response, full_rect, ruler_rect, tracks_rect, base_y, px_per_us, any_header_btn_hovered, hover_pos, &time_to_x, &x_to_time);
+
+            let has_hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if has_hovered_files {
+                let drop_painter = painter.with_clip_rect(tracks_rect);
+                drop_painter.rect_filled(
+                    tracks_rect,
+                    CornerRadius::same(4),
+                    egui::Color32::from_rgba_unmultiplied(139, 92, 246, 26),
+                );
+                drop_painter.rect_stroke(
+                    tracks_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(2.0_f32, ACCENT_PURPLE_LIGHT),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(pos) = hover_pos {
+                    if tracks_rect.contains(pos) {
+                        drop_painter.line_segment(
+                            [
+                                Pos2::new(pos.x, tracks_rect.top()),
+                                Pos2::new(pos.x, tracks_rect.bottom()),
+                            ],
+                            Stroke::new(2.0_f32, ACCENT_PURPLE_LIGHT),
+                        );
+                    }
+                }
+            }
         });
 }

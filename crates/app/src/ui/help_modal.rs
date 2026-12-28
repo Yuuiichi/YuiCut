@@ -103,15 +103,21 @@ pub fn show_help_modal(app: &mut YuiCutApp, ctx: &Context) {
                     ui.set_width(ui.available_width());
                     match app.help_modal_tab {
                         HelpModalTab::Shortcuts => {
-                            let rows: [(&str, &str); 14] = [
+                            let rows: [(&str, &str); 20] = [
                                 (t.help_key_space, t.help_sc_play_pause),
                                 ("J / K / L", t.help_sc_jkl),
                                 (t.help_key_left_right, t.help_sc_step),
+                                (t.help_key_shift_left_right, t.help_sc_step_10),
+                                (t.help_key_up_down, t.help_sc_edit_points),
                                 (t.help_key_home_end, t.help_sc_home_end),
                                 ("S / Ctrl+B", t.help_sc_split),
+                                ("Q", t.help_sc_trim_q),
+                                ("W", t.help_sc_trim_w),
                                 (t.help_key_del, t.help_sc_delete),
+                                (t.help_key_shift_del, t.help_sc_ripple_delete),
                                 ("Ctrl+Z / Ctrl+Y", t.help_sc_undo_redo),
                                 ("Ctrl+C / V / D", t.help_sc_copy_paste),
+                                ("Ctrl+Shift+C / V", t.help_sc_copy_paste_attrs),
                                 ("I / O / Alt+X", t.help_sc_range),
                                 ("M", t.help_sc_marker),
                                 ("Ctrl+0", t.help_sc_zoom_fit),
@@ -119,18 +125,28 @@ pub fn show_help_modal(app: &mut YuiCutApp, ctx: &Context) {
                                 ("Ctrl+,", t.help_sc_prefs),
                                 ("F1", t.help_sc_help),
                             ];
-                            egui::Grid::new("help_shortcuts_grid")
-                                .num_columns(2)
-                                .spacing([16.0, 6.0])
-                                .min_col_width(130.0)
+                            egui::ScrollArea::vertical()
+                                .id_salt("help_shortcuts_scroll")
+                                .auto_shrink([false, true])
+                                .max_height(
+                                    (ctx.screen_rect().height() - 190.0).clamp(200.0, 480.0),
+                                )
                                 .show(ui, |ui| {
-                                    for (keys, desc) in rows {
-                                        keycap(ui, keys);
-                                        ui.label(
-                                            RichText::new(desc).size(12.0).color(TEXT_PRIMARY),
-                                        );
-                                        ui.end_row();
-                                    }
+                                    egui::Grid::new("help_shortcuts_grid")
+                                        .num_columns(2)
+                                        .spacing([16.0, 6.0])
+                                        .min_col_width(130.0)
+                                        .show(ui, |ui| {
+                                            for (keys, desc) in rows {
+                                                keycap(ui, keys);
+                                                ui.label(
+                                                    RichText::new(desc)
+                                                        .size(12.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
                                 });
                         }
                         HelpModalTab::About => {

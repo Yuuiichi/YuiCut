@@ -230,15 +230,6 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                             },
                             ACCENT_PURPLE_LIGHT,
                         );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&resolved_file_name)
-                                    .strong()
-                                    .size(12.0)
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        );
                         let summary_meta = match app.export_modal.format {
                             ExportFormat::AudioMp3 => format!(
                                 "MP3 · 192 kbps · {}",
@@ -262,6 +253,20 @@ pub fn show_export_modal(app: &mut YuiCutApp, ctx: &Context) {
                                     .monospace()
                                     .size(11.0)
                                     .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&resolved_file_name)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
                             );
                         });
                     });

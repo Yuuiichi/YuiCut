@@ -8,7 +8,10 @@ use egui::{
     Button, Color32, CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
     Vec2,
 };
-use yuicut_core::{format_timecode, secs_to_us, us_to_secs, ClipContent, MediaKind};
+use yuicut_core::{
+    format_timecode, secs_to_us, us_to_secs, BlurKind, ClipContent, Easing, KeyframeProperty,
+    MediaKind, TextAnimation, TimeUs, KEYFRAME_TIME_TOL_US,
+};
 fn inspector_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(BG_CARD)
@@ -65,6 +68,185 @@ struct SliderInteraction {
     active: bool,
 }
 
+fn easing_label(t: &'static crate::i18n::Strings, easing: Easing) -> &'static str {
+    match easing {
+        Easing::Linear => t.insp_kf_easing_linear,
+        Easing::EaseIn => t.insp_kf_easing_ease_in,
+        Easing::EaseOut => t.insp_kf_easing_ease_out,
+        Easing::EaseInOut => t.insp_kf_easing_ease_in_out,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyframe_controls(
+    ui: &mut Ui,
+    t: &'static crate::i18n::Strings,
+    edited: &mut yuicut_core::Clip,
+    prop: KeyframeProperty,
+    local_us: TimeUs,
+    current_val: f32,
+    pending_jump: &mut Option<TimeUs>,
+    changed: &mut bool,
+    discrete_change: &mut bool,
+) {
+    let prev_t = edited.keyframes.prev_keyframe_time(prop, local_us);
+    let next_t = edited.keyframes.next_keyframe_time(prop, local_us);
+    let on_kf = edited
+        .keyframes
+        .has_keyframe_near(prop, local_us, KEYFRAME_TIME_TOL_US);
+    let has_any = !edited.keyframes.track(prop).is_empty();
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+
+        // Previous keyframe button ◀
+        let prev_resp = ui
+            .add_enabled(
+                prev_t.is_some(),
+                Button::new(RichText::new("◀").size(9.5))
+                    .frame(false)
+                    .min_size(Vec2::new(14.0, 20.0)),
+            )
+            .on_hover_text(t.insp_kf_prev_tip);
+        if prev_resp.clicked() {
+            if let Some(pt) = prev_t {
+                *pending_jump = Some(edited.timeline_start_us + pt);
+            }
+        }
+
+        // Toggle keyframe diamond ◆
+        let (d_rect, d_resp) = ui.allocate_exact_size(Vec2::new(18.0, 20.0), Sense::click());
+        let center = d_rect.center();
+        let r = 4.5_f32;
+        let diamond = vec![
+            egui::pos2(center.x, center.y - r),
+            egui::pos2(center.x + r, center.y),
+            egui::pos2(center.x, center.y + r),
+            egui::pos2(center.x - r, center.y),
+        ];
+        let (fill, stroke) = if on_kf.is_some() {
+            (
+                ACCENT_PURPLE_LIGHT,
+                Stroke::new(1.2_f32, Color32::WHITE),
+            )
+        } else if has_any {
+            (
+                Color32::TRANSPARENT,
+                Stroke::new(1.5_f32, ACCENT_PURPLE_LIGHT),
+            )
+        } else if d_resp.hovered() {
+            (
+                Color32::TRANSPARENT,
+                Stroke::new(1.4_f32, TEXT_PRIMARY),
+            )
+        } else {
+            (
+                Color32::TRANSPARENT,
+                Stroke::new(1.2_f32, TEXT_MUTED),
+            )
+        };
+        ui.painter()
+            .add(egui::Shape::convex_polygon(diamond, fill, stroke));
+        if d_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if d_resp.on_hover_text(t.insp_kf_toggle_tip).clicked() {
+            if on_kf.is_some() {
+                edited
+                    .keyframes
+                    .remove_keyframe_near(prop, local_us, KEYFRAME_TIME_TOL_US);
+            } else {
+                edited
+                    .keyframes
+                    .set_keyframe(prop, local_us, current_val, Easing::Linear);
+            }
+            *changed = true;
+            *discrete_change = true;
+        }
+
+        // Next keyframe button ▶
+        let next_resp = ui
+            .add_enabled(
+                next_t.is_some(),
+                Button::new(RichText::new("▶").size(9.5))
+                    .frame(false)
+                    .min_size(Vec2::new(14.0, 20.0)),
+            )
+            .on_hover_text(t.insp_kf_next_tip);
+        if next_resp.clicked() {
+            if let Some(nt) = next_t {
+                *pending_jump = Some(edited.timeline_start_us + nt);
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyframe_easing_row(
+    ui: &mut Ui,
+    t: &'static crate::i18n::Strings,
+    clip_id: uuid::Uuid,
+    edited: &mut yuicut_core::Clip,
+    prop: KeyframeProperty,
+    local_us: TimeUs,
+    changed: &mut bool,
+    discrete_change: &mut bool,
+) {
+    let Some(idx) = edited
+        .keyframes
+        .has_keyframe_near(prop, local_us, KEYFRAME_TIME_TOL_US)
+    else {
+        return;
+    };
+    let cur_easing = edited.keyframes.track(prop)[idx].easing;
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.add(
+            egui::Label::new(RichText::new(t.insp_kf_easing).size(10.5).color(TEXT_MUTED))
+                .truncate(),
+        );
+        egui::ComboBox::from_id_salt(("kf_easing", clip_id, prop))
+            .width(98.0)
+            .selected_text(RichText::new(easing_label(t, cur_easing)).size(11.0))
+            .show_ui(ui, |ui| {
+                for ease in [
+                    Easing::Linear,
+                    Easing::EaseIn,
+                    Easing::EaseOut,
+                    Easing::EaseInOut,
+                ] {
+                    if ui
+                        .selectable_label(cur_easing == ease, easing_label(t, ease))
+                        .clicked()
+                    {
+                        edited.keyframes.track_mut(prop)[idx].easing = ease;
+                        *changed = true;
+                        *discrete_change = true;
+                    }
+                }
+            });
+    });
+}
+
+fn set_keyframed_or_static(
+    edited: &mut yuicut_core::Clip,
+    prop: KeyframeProperty,
+    local_us: TimeUs,
+    new_val: f32,
+    apply_static: impl FnOnce(&mut yuicut_core::Clip, f32),
+) {
+    if !edited.keyframes.track(prop).is_empty() {
+        let easing = edited
+            .keyframes
+            .has_keyframe_near(prop, local_us, KEYFRAME_TIME_TOL_US)
+            .map(|i| edited.keyframes.track(prop)[i].easing)
+            .unwrap_or(Easing::Linear);
+        edited.keyframes.set_keyframe(prop, local_us, new_val, easing);
+    } else {
+        apply_static(edited, new_val);
+    }
+}
+
 fn inspector_slider_row(
     ui: &mut Ui,
     label: &str,
@@ -72,6 +254,20 @@ fn inspector_slider_row(
     range: std::ops::RangeInclusive<f32>,
     decimals: usize,
     suffix: &str,
+) -> SliderInteraction {
+    inspector_slider_row_with_trailing(ui, label, value, range, decimals, suffix, 0.0, |_| {})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_slider_row_with_trailing(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &str,
+    trailing_w: f32,
+    trailing: impl FnOnce(&mut Ui),
 ) -> SliderInteraction {
     let mut changed = false;
     let mut interacting = false;
@@ -86,12 +282,19 @@ fn inspector_slider_row(
             Vec2::new(62.0, 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(12.0).color(TEXT_MUTED)).truncate(),
+                );
             },
         );
 
         let dv_w = 56.0;
-        let bar_w = (ui.available_width() - dv_w - 6.0).max(70.0);
+        let extra = if trailing_w > 0.0 {
+            trailing_w + 6.0
+        } else {
+            0.0
+        };
+        let bar_w = (ui.available_width() - dv_w - 6.0 - extra).max(36.0);
         let (bar_rect, resp) = ui.allocate_exact_size(Vec2::new(bar_w, 22.0), Sense::click_and_drag());
         let rail_rect = Rect::from_center_size(
             bar_rect.center(),
@@ -163,6 +366,10 @@ fn inspector_slider_row(
             }
             interacting |= dv_resp.dragged() || dv_resp.has_focus();
         });
+
+        if trailing_w > 0.0 {
+            trailing(ui);
+        }
     });
 
     SliderInteraction {
@@ -459,9 +666,11 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
     let original = clip_snapshot.clone();
     let mut edited = original.clone();
     let fps = app.project.fps;
+    let local_us = (app.playhead_us - edited.timeline_start_us).clamp(0, edited.duration_us.max(0));
     let max_fade_secs = us_to_secs(edited.duration_us) as f32;
     let mut changed = false;
     let mut discrete_change = false;
+    let mut pending_kf_jump: Option<TimeUs> = None;
     let mut changed_continuous_key: Option<&'static str> = None;
     let mut active_continuous_key: Option<&'static str> = None;
     let mut pending_transition_edit: Option<(
@@ -809,16 +1018,57 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                 }
 
                 ui.add_space(6.0);
-                let mut opacity_pct = edited.opacity * 100.0;
-                let op_res = inspector_slider_row(ui, t.insp_opacity, &mut opacity_pct, 0.0..=100.0, 0, "%");
+                let cur_op = edited
+                    .keyframes
+                    .evaluate(KeyframeProperty::Opacity, local_us, edited.opacity);
+                let mut opacity_pct = cur_op * 100.0;
+                let op_res = inspector_slider_row_with_trailing(
+                    ui,
+                    t.insp_opacity,
+                    &mut opacity_pct,
+                    0.0..=100.0,
+                    0,
+                    "%",
+                    58.0,
+                    |ui| {
+                        keyframe_controls(
+                            ui,
+                            t,
+                            &mut edited,
+                            KeyframeProperty::Opacity,
+                            local_us,
+                            cur_op,
+                            &mut pending_kf_jump,
+                            &mut changed,
+                            &mut discrete_change,
+                        );
+                    },
+                );
                 if op_res.active {
                     active_continuous_key = Some("opacity");
                 }
                 if op_res.changed {
-                    edited.opacity = (opacity_pct / 100.0).clamp(0.0, 1.0);
+                    let new_op = (opacity_pct / 100.0).clamp(0.0, 1.0);
+                    set_keyframed_or_static(
+                        &mut edited,
+                        KeyframeProperty::Opacity,
+                        local_us,
+                        new_op,
+                        |c, v| c.opacity = v,
+                    );
                     changed = true;
                     changed_continuous_key = Some("opacity");
                 }
+                keyframe_easing_row(
+                    ui,
+                    t,
+                    clip_id,
+                    &mut edited,
+                    KeyframeProperty::Opacity,
+                    local_us,
+                    &mut changed,
+                    &mut discrete_change,
+                );
 
                 ui.add_space(2.0);
                 let mut dur_s = us_to_secs(edited.duration_us) as f32;
@@ -919,6 +1169,58 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                 }
             });
 
+            // Card B2: Text Animation (Entry)
+            inspector_card(ui, |ui| {
+                section_header(
+                    ui,
+                    Icon::Sparkles,
+                    t.insp_text_anim_card,
+                    ACCENT_PURPLE_LIGHT,
+                );
+                ui.add_space(6.0);
+
+                if let ClipContent::Text(ref mut style) = edited.content {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (lbl, anim) in [
+                            (t.insp_text_anim_none, TextAnimation::None),
+                            (t.insp_text_anim_fade, TextAnimation::Fade),
+                            (t.insp_text_anim_slide_up, TextAnimation::SlideUp),
+                            (t.insp_text_anim_slide_down, TextAnimation::SlideDown),
+                            (t.insp_text_anim_pop, TextAnimation::Pop),
+                        ] {
+                            let active = style.animation_in == anim;
+                            if inspector_chip(ui, lbl, active).clicked() {
+                                style.animation_in = anim;
+                                changed = true;
+                                discrete_change = true;
+                            }
+                        }
+                    });
+
+                    if style.animation_in != TextAnimation::None {
+                        ui.add_space(6.0);
+                        let mut dur_s = us_to_secs(style.effective_anim_in_us()) as f32;
+                        let dur_res = inspector_slider_row(
+                            ui,
+                            t.insp_text_anim_duration,
+                            &mut dur_s,
+                            0.05..=2.0,
+                            2,
+                            " s",
+                        );
+                        if dur_res.active {
+                            active_continuous_key = Some("text_anim_in_us");
+                        }
+                        if dur_res.changed {
+                            style.anim_in_us = secs_to_us(dur_s.clamp(0.05, 2.0) as f64);
+                            changed = true;
+                            changed_continuous_key = Some("text_anim_in_us");
+                        }
+                    }
+                }
+            });
+
             // Card C: Transition & Animación (Fade)
             if prev_clip_info.is_some() || edited.transition_in.is_some() {
                 show_transition_section(
@@ -946,30 +1248,116 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                 section_header(ui, Icon::SlidersVertical, t.insp_video_audio_card, ACCENT_PURPLE_LIGHT);
                 ui.add_space(6.0);
                 if track_kind != yuicut_core::TrackKind::Audio {
-                    let mut opacity_pct = edited.opacity * 100.0;
-                    let op_res = inspector_slider_row(ui, t.insp_opacity, &mut opacity_pct, 0.0..=100.0, 0, "%");
+                    let cur_op = edited.keyframes.evaluate(
+                        KeyframeProperty::Opacity,
+                        local_us,
+                        edited.opacity,
+                    );
+                    let mut opacity_pct = cur_op * 100.0;
+                    let op_res = inspector_slider_row_with_trailing(
+                        ui,
+                        t.insp_opacity,
+                        &mut opacity_pct,
+                        0.0..=100.0,
+                        0,
+                        "%",
+                        58.0,
+                        |ui| {
+                            keyframe_controls(
+                                ui,
+                                t,
+                                &mut edited,
+                                KeyframeProperty::Opacity,
+                                local_us,
+                                cur_op,
+                                &mut pending_kf_jump,
+                                &mut changed,
+                                &mut discrete_change,
+                            );
+                        },
+                    );
                     if op_res.active {
                         active_continuous_key = Some("opacity");
                     }
                     if op_res.changed {
-                        edited.opacity = (opacity_pct / 100.0).clamp(0.0, 1.0);
+                        let new_op = (opacity_pct / 100.0).clamp(0.0, 1.0);
+                        set_keyframed_or_static(
+                            &mut edited,
+                            KeyframeProperty::Opacity,
+                            local_us,
+                            new_op,
+                            |c, v| c.opacity = v,
+                        );
                         changed = true;
                         changed_continuous_key = Some("opacity");
                     }
+                    keyframe_easing_row(
+                        ui,
+                        t,
+                        clip_id,
+                        &mut edited,
+                        KeyframeProperty::Opacity,
+                        local_us,
+                        &mut changed,
+                        &mut discrete_change,
+                    );
                 }
 
                 if !edited.audio_detached {
                     ui.add_space(2.0);
-                    let mut vol_pct = edited.volume * 100.0;
-                    let vol_res = inspector_slider_row(ui, t.insp_volume, &mut vol_pct, 0.0..=200.0, 0, "%");
+                    let cur_vol = edited.keyframes.evaluate(
+                        KeyframeProperty::Volume,
+                        local_us,
+                        edited.volume,
+                    );
+                    let mut vol_pct = cur_vol * 100.0;
+                    let vol_res = inspector_slider_row_with_trailing(
+                        ui,
+                        t.insp_volume,
+                        &mut vol_pct,
+                        0.0..=200.0,
+                        0,
+                        "%",
+                        58.0,
+                        |ui| {
+                            keyframe_controls(
+                                ui,
+                                t,
+                                &mut edited,
+                                KeyframeProperty::Volume,
+                                local_us,
+                                cur_vol,
+                                &mut pending_kf_jump,
+                                &mut changed,
+                                &mut discrete_change,
+                            );
+                        },
+                    );
                     if vol_res.active {
                         active_continuous_key = Some("volume");
                     }
                     if vol_res.changed {
-                        edited.volume = (vol_pct / 100.0).clamp(0.0, 2.0);
+                        let new_vol = (vol_pct / 100.0).clamp(0.0, 2.0);
+                        set_keyframed_or_static(
+                            &mut edited,
+                            KeyframeProperty::Volume,
+                            local_us,
+                            new_vol,
+                            |c, v| c.volume = v,
+                        );
                         changed = true;
                         changed_continuous_key = Some("volume");
                     }
+                    keyframe_easing_row(
+                        ui,
+                        t,
+                        clip_id,
+                        &mut edited,
+                        KeyframeProperty::Volume,
+                        local_us,
+                        &mut changed,
+                        &mut discrete_change,
+                    );
                 }
 
                 let is_image_asset = edited
@@ -1112,80 +1500,224 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                     );
                     ui.add_space(6.0);
 
-                    let mut scale_pct = edited.transform.scale * 100.0;
-                    let sc_res = inspector_slider_row(
+                    let cur_scale = edited.keyframes.evaluate(
+                        KeyframeProperty::Scale,
+                        local_us,
+                        edited.transform.scale,
+                    );
+                    let mut scale_pct = cur_scale * 100.0;
+                    let sc_res = inspector_slider_row_with_trailing(
                         ui,
                         t.insp_scale,
                         &mut scale_pct,
                         10.0..=400.0,
                         0,
                         "%",
+                        58.0,
+                        |ui| {
+                            keyframe_controls(
+                                ui,
+                                t,
+                                &mut edited,
+                                KeyframeProperty::Scale,
+                                local_us,
+                                cur_scale,
+                                &mut pending_kf_jump,
+                                &mut changed,
+                                &mut discrete_change,
+                            );
+                        },
                     );
                     if sc_res.active {
                         active_continuous_key = Some("transform_scale");
                     }
                     if sc_res.changed {
-                        edited.transform.scale = (scale_pct / 100.0).clamp(0.1, 4.0);
+                        let new_scale = (scale_pct / 100.0).clamp(0.1, 4.0);
+                        set_keyframed_or_static(
+                            &mut edited,
+                            KeyframeProperty::Scale,
+                            local_us,
+                            new_scale,
+                            |c, v| c.transform.scale = v,
+                        );
                         changed = true;
                         changed_continuous_key = Some("transform_scale");
                     }
+                    keyframe_easing_row(
+                        ui,
+                        t,
+                        clip_id,
+                        &mut edited,
+                        KeyframeProperty::Scale,
+                        local_us,
+                        &mut changed,
+                        &mut discrete_change,
+                    );
 
                     ui.add_space(2.0);
-                    let mut px_pct = edited.transform.pos_x * 100.0;
-                    let px_res = inspector_slider_row(
+                    let cur_px = edited.keyframes.evaluate(
+                        KeyframeProperty::PosX,
+                        local_us,
+                        edited.transform.pos_x,
+                    );
+                    let mut px_pct = cur_px * 100.0;
+                    let px_res = inspector_slider_row_with_trailing(
                         ui,
                         t.insp_pos_x,
                         &mut px_pct,
                         -100.0..=100.0,
                         0,
                         "%",
+                        58.0,
+                        |ui| {
+                            keyframe_controls(
+                                ui,
+                                t,
+                                &mut edited,
+                                KeyframeProperty::PosX,
+                                local_us,
+                                cur_px,
+                                &mut pending_kf_jump,
+                                &mut changed,
+                                &mut discrete_change,
+                            );
+                        },
                     );
                     if px_res.active {
                         active_continuous_key = Some("transform_pos_x");
                     }
                     if px_res.changed {
-                        edited.transform.pos_x = (px_pct / 100.0).clamp(-1.0, 1.0);
+                        let new_px = (px_pct / 100.0).clamp(-1.0, 1.0);
+                        set_keyframed_or_static(
+                            &mut edited,
+                            KeyframeProperty::PosX,
+                            local_us,
+                            new_px,
+                            |c, v| c.transform.pos_x = v,
+                        );
                         changed = true;
                         changed_continuous_key = Some("transform_pos_x");
                     }
+                    keyframe_easing_row(
+                        ui,
+                        t,
+                        clip_id,
+                        &mut edited,
+                        KeyframeProperty::PosX,
+                        local_us,
+                        &mut changed,
+                        &mut discrete_change,
+                    );
 
                     ui.add_space(2.0);
-                    let mut py_pct = edited.transform.pos_y * 100.0;
-                    let py_res = inspector_slider_row(
+                    let cur_py = edited.keyframes.evaluate(
+                        KeyframeProperty::PosY,
+                        local_us,
+                        edited.transform.pos_y,
+                    );
+                    let mut py_pct = cur_py * 100.0;
+                    let py_res = inspector_slider_row_with_trailing(
                         ui,
                         t.insp_pos_y,
                         &mut py_pct,
                         -100.0..=100.0,
                         0,
                         "%",
+                        58.0,
+                        |ui| {
+                            keyframe_controls(
+                                ui,
+                                t,
+                                &mut edited,
+                                KeyframeProperty::PosY,
+                                local_us,
+                                cur_py,
+                                &mut pending_kf_jump,
+                                &mut changed,
+                                &mut discrete_change,
+                            );
+                        },
                     );
                     if py_res.active {
                         active_continuous_key = Some("transform_pos_y");
                     }
                     if py_res.changed {
-                        edited.transform.pos_y = (py_pct / 100.0).clamp(-1.0, 1.0);
+                        let new_py = (py_pct / 100.0).clamp(-1.0, 1.0);
+                        set_keyframed_or_static(
+                            &mut edited,
+                            KeyframeProperty::PosY,
+                            local_us,
+                            new_py,
+                            |c, v| c.transform.pos_y = v,
+                        );
                         changed = true;
                         changed_continuous_key = Some("transform_pos_y");
                     }
+                    keyframe_easing_row(
+                        ui,
+                        t,
+                        clip_id,
+                        &mut edited,
+                        KeyframeProperty::PosY,
+                        local_us,
+                        &mut changed,
+                        &mut discrete_change,
+                    );
 
                     ui.add_space(2.0);
-                    let rot_res = inspector_slider_row(
+                    let cur_rot = edited.keyframes.evaluate(
+                        KeyframeProperty::Rotation,
+                        local_us,
+                        edited.transform.rotation_deg,
+                    );
+                    let mut rot_val = cur_rot;
+                    let rot_res = inspector_slider_row_with_trailing(
                         ui,
                         t.insp_rotation,
-                        &mut edited.transform.rotation_deg,
+                        &mut rot_val,
                         -180.0..=180.0,
                         0,
                         "°",
+                        58.0,
+                        |ui| {
+                            keyframe_controls(
+                                ui,
+                                t,
+                                &mut edited,
+                                KeyframeProperty::Rotation,
+                                local_us,
+                                cur_rot,
+                                &mut pending_kf_jump,
+                                &mut changed,
+                                &mut discrete_change,
+                            );
+                        },
                     );
                     if rot_res.active {
                         active_continuous_key = Some("transform_rotation");
                     }
                     if rot_res.changed {
-                        edited.transform.rotation_deg =
-                            edited.transform.rotation_deg.clamp(-180.0, 180.0);
+                        let new_rot = rot_val.clamp(-180.0, 180.0);
+                        set_keyframed_or_static(
+                            &mut edited,
+                            KeyframeProperty::Rotation,
+                            local_us,
+                            new_rot,
+                            |c, v| c.transform.rotation_deg = v,
+                        );
                         changed = true;
                         changed_continuous_key = Some("transform_rotation");
                     }
+                    keyframe_easing_row(
+                        ui,
+                        t,
+                        clip_id,
+                        &mut edited,
+                        KeyframeProperty::Rotation,
+                        local_us,
+                        &mut changed,
+                        &mut discrete_change,
+                    );
 
                     ui.add_space(4.0);
                     let mut crop_l_pct = edited.transform.crop_left * 100.0;
@@ -1264,8 +1796,8 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                     }
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                         let is_fit = (edited.transform.scale - 1.0).abs() < 0.01
                             && edited.transform.pos_x.abs() < 0.01
                             && edited.transform.pos_y.abs() < 0.01;
@@ -1391,6 +1923,67 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
                         }
                     });
                 });
+
+                inspector_card(ui, |ui| {
+                    section_header(ui, Icon::Sparkles, t.insp_effect_card, ACCENT_PURPLE_LIGHT);
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if inspector_chip(ui, t.insp_blur_none, edited.blur_kind == BlurKind::None)
+                            .clicked()
+                        {
+                            edited.blur_kind = BlurKind::None;
+                            changed = true;
+                            discrete_change = true;
+                        }
+                        if inspector_chip(ui, t.insp_blur_blur, edited.blur_kind == BlurKind::Blur)
+                            .clicked()
+                        {
+                            edited.blur_kind = BlurKind::Blur;
+                            if edited.blur_strength <= 0.01 {
+                                edited.blur_strength = 0.35;
+                            }
+                            changed = true;
+                            discrete_change = true;
+                        }
+                        if inspector_chip(
+                            ui,
+                            t.insp_blur_pixelate,
+                            edited.blur_kind == BlurKind::Pixelate,
+                        )
+                        .clicked()
+                        {
+                            edited.blur_kind = BlurKind::Pixelate;
+                            if edited.blur_strength <= 0.01 {
+                                edited.blur_strength = 0.35;
+                            }
+                            changed = true;
+                            discrete_change = true;
+                        }
+                    });
+
+                    if edited.blur_kind != BlurKind::None {
+                        ui.add_space(6.0);
+                        let mut str_pct = edited.blur_strength * 100.0;
+                        let str_res = inspector_slider_row(
+                            ui,
+                            t.insp_blur_strength,
+                            &mut str_pct,
+                            0.0..=100.0,
+                            0,
+                            "%",
+                        );
+                        if str_res.active {
+                            active_continuous_key = Some("blur_strength");
+                        }
+                        if str_res.changed {
+                            edited.blur_strength = (str_pct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                            changed_continuous_key = Some("blur_strength");
+                        }
+                    }
+                });
             }
 
             if prev_clip_info.is_some() || edited.transition_in.is_some() {
@@ -1417,12 +2010,18 @@ pub(super) fn show_inspector_tab(app: &mut YuiCutApp, ui: &mut Ui) {
         });
     });
 
+    if let Some(target_us) = pending_kf_jump {
+        app.stop_playback();
+        app.jump_to_time(target_us);
+    }
+
     if track_locked {
         app.sync_inspector_edit_session(clip_id, None);
     } else if let Some((new_tr, is_discrete, cont_key)) = pending_transition_edit {
         app.set_clip_transition_with_undo(clip_id, new_tr, is_discrete, cont_key);
     } else if changed {
         let audio_needs_restart = edited.volume != original.volume
+            || edited.keyframes.volume != original.keyframes.volume
             || edited.fade_in_us != original.fade_in_us
             || edited.fade_out_us != original.fade_out_us
             || edited.duration_us != original.duration_us

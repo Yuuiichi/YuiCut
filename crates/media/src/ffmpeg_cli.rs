@@ -7,9 +7,10 @@ use crate::filtergraph::{
 };
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 use yuicut_core::{secs_to_us, MediaAsset, MediaKind, Project, TimeUs};
 
@@ -153,6 +154,134 @@ impl FfmpegCliBackend {
             ));
         }
         Ok(())
+    }
+
+    fn build_decode_frame_command(
+        &self,
+        asset: &MediaAsset,
+        time_us: TimeUs,
+        max_width: u32,
+    ) -> (Command, u32, u32) {
+        let src_w = asset.width.max(2);
+        let src_h = asset.height.max(2);
+        let original_res = max_width == 0 || max_width >= src_w;
+        let (target_w, target_h) = if original_res {
+            (src_w, src_h)
+        } else {
+            let tw = ((src_w.min(max_width.max(64))) / 2 * 2).max(2);
+            let aspect = src_h as f64 / src_w as f64;
+            let th = (((tw as f64 * aspect).round() as u32) / 2 * 2).max(2);
+            (tw, th)
+        };
+
+        let secs =
+            (time_us.max(0) as f64 / 1_000_000.0).min(asset.duration_us as f64 / 1_000_000.0);
+
+        let mut cmd = hidden_command(&self.ffmpeg_path);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-probesize",
+            "1000000",
+            "-analyzeduration",
+            "500000",
+            "-threads",
+            "2",
+        ]);
+        if asset.kind != MediaKind::Image {
+            cmd.args(["-ss", &format!("{secs:.4}")]);
+        }
+        cmd.arg("-i").arg(&asset.path).args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-frames:v",
+            "1",
+            "-sws_flags",
+            "fast_bilinear",
+        ]);
+        if !original_res {
+            cmd.args([
+                "-vf",
+                &format!("scale={target_w}:{target_h}:flags=fast_bilinear"),
+            ]);
+        }
+        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+        (cmd, target_w, target_h)
+    }
+
+    pub fn decode_frame_cancellable(
+        &self,
+        asset: &MediaAsset,
+        time_us: TimeUs,
+        max_width: u32,
+        cancel_gen: &AtomicU64,
+        expected_gen: u64,
+    ) -> Result<Option<RgbaFrame>> {
+        if cancel_gen.load(Ordering::Relaxed) != expected_gen {
+            return Ok(None);
+        }
+
+        let (mut cmd, target_w, target_h) =
+            self.build_decode_frame_command(asset, time_us, max_width);
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Failed to execute ffmpeg frame decode")?;
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("Failed to capture ffmpeg frame decode stdout"));
+        };
+
+        let expected_len = (target_w as usize) * (target_h as usize) * 4;
+        let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+        let mut data = vec![0u8; expected_len];
+        let mut filled = 0usize;
+        const CHUNK_SIZE: usize = 64 * 1024;
+
+        while filled < expected_len {
+            if cancel_gen.load(Ordering::Relaxed) != expected_gen {
+                drop(reader);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            let end = (filled + CHUNK_SIZE).min(expected_len);
+            match reader.read(&mut data[filled..end]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    drop(reader);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e).context("Failed reading ffmpeg frame decode output");
+                }
+            }
+        }
+
+        drop(reader);
+        let _ = child.wait();
+
+        if cancel_gen.load(Ordering::Relaxed) != expected_gen {
+            return Ok(None);
+        }
+
+        if filled < expected_len {
+            return Err(anyhow!(
+                "Decoded frame too small ({filled} < {expected_len})"
+            ));
+        }
+
+        Ok(Some(RgbaFrame {
+            width: target_w,
+            height: target_h,
+            data,
+        }))
     }
 }
 
@@ -532,46 +661,12 @@ impl MediaBackend for FfmpegCliBackend {
     }
 
     fn decode_frame(&self, asset: &MediaAsset, time_us: TimeUs, max_width: u32) -> Result<RgbaFrame> {
-        let src_w = asset.width.max(2);
-        let src_h = asset.height.max(2);
-        let original_res = max_width == 0 || max_width >= src_w;
-        let (target_w, target_h) = if original_res {
-            (src_w, src_h)
-        } else {
-            let tw = ((src_w.min(max_width.max(64))) / 2 * 2).max(2);
-            let aspect = src_h as f64 / src_w as f64;
-            let th = (((tw as f64 * aspect).round() as u32) / 2 * 2).max(2);
-            (tw, th)
-        };
-
-        let secs = (time_us.max(0) as f64 / 1_000_000.0).min(asset.duration_us as f64 / 1_000_000.0);
-
-        let mut cmd = hidden_command(&self.ffmpeg_path);
-        cmd.args(["-hide_banner", "-loglevel", "error"]);
-        if asset.kind != MediaKind::Image {
-            cmd.args(["-ss", &format!("{secs:.4}")]);
-        }
-        cmd.arg("-i").arg(&asset.path).args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-threads",
-            "2",
-            "-frames:v",
-            "1",
-        ]);
-        if !original_res {
-            cmd.args([
-                "-vf",
-                &format!("scale={target_w}:{target_h}:flags=fast_bilinear"),
-            ]);
-        }
-        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let (mut cmd, target_w, target_h) =
+            self.build_decode_frame_command(asset, time_us, max_width);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let output = cmd.output().context("Failed to execute ffmpeg frame decode")?;
-        let expected_len = (target_w * target_h * 4) as usize;
+        let expected_len = (target_w as usize) * (target_h as usize) * 4;
         if output.stdout.len() < expected_len {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow!(
@@ -582,10 +677,12 @@ impl MediaBackend for FfmpegCliBackend {
             ));
         }
 
+        let mut data = output.stdout;
+        data.truncate(expected_len);
         Ok(RgbaFrame {
             width: target_w,
             height: target_h,
-            data: output.stdout[..expected_len].to_vec(),
+            data,
         })
     }
 
@@ -1012,11 +1109,24 @@ pub fn generate_video_proxy(ffmpeg_path: &Path, src_path: &Path, dst_path: &Path
     let _ = std::fs::remove_file(&tmp_path);
 
     let output = hidden_command(ffmpeg_path)
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-i",
+        ])
         .arg(src_path)
         .args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
             "-vf",
-            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear",
             "-c:v",
             "libx264",
             "-preset",
@@ -1025,7 +1135,6 @@ pub fn generate_video_proxy(ffmpeg_path: &Path, src_path: &Path, dst_path: &Path
             "24",
             "-g",
             "15",
-            "-an",
             "-pix_fmt",
             "yuv420p",
             "-movflags",

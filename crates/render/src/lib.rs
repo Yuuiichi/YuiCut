@@ -29,6 +29,15 @@ pub fn rgba_frame_to_color_image(frame: &RgbaFrame) -> ColorImage {
     )
 }
 
+/// Fast-path conversion for opaque video frames (alpha == 255), skipping per-pixel
+/// unmultiplied-to-premultiplied alpha conversion.
+pub fn rgba_frame_to_color_image_opaque(frame: &RgbaFrame) -> ColorImage {
+    ColorImage::from_rgba_premultiplied(
+        [frame.width as usize, frame.height as usize],
+        &frame.data,
+    )
+}
+
 /// Memory-bounded LRU frame cache to keep RAM low while making timeline scrubbing instant.
 pub struct FrameCache {
     entries: HashMap<FrameKey, Arc<ColorImage>>,
@@ -113,6 +122,7 @@ pub struct PreviewTexture {
     texture_name: String,
     last_key: Option<FrameKey>,
     last_color: (i16, i16, i16),
+    last_blur: (u8, u16),
     has_frame: bool,
 }
 
@@ -123,6 +133,7 @@ impl Default for PreviewTexture {
             texture_name: format!("yuicut_preview_{}", Uuid::new_v4()),
             last_key: None,
             last_color: (0, 1000, 1000),
+            last_blur: (0, 0),
             has_frame: false,
         }
     }
@@ -130,12 +141,18 @@ impl Default for PreviewTexture {
 
 impl PreviewTexture {
     pub fn update(&mut self, ctx: &Context, key: FrameKey, image: Arc<ColorImage>) {
-        self.update_with_color(ctx, key, (0, 1000, 1000), image);
+        self.update_with_effects(ctx, key, (0, 1000, 1000), (0, 0), image);
     }
 
-    pub fn is_up_to_date(&self, key: FrameKey, color_key: (i16, i16, i16)) -> bool {
+    pub fn is_up_to_date(
+        &self,
+        key: FrameKey,
+        color_key: (i16, i16, i16),
+        blur_key: (u8, u16),
+    ) -> bool {
         self.last_key == Some(key)
             && self.last_color == color_key
+            && self.last_blur == blur_key
             && self.handle.is_some()
             && self.has_frame
     }
@@ -147,7 +164,18 @@ impl PreviewTexture {
         color_key: (i16, i16, i16),
         image: Arc<ColorImage>,
     ) {
-        if self.is_up_to_date(key, color_key) {
+        self.update_with_effects(ctx, key, color_key, (0, 0), image);
+    }
+
+    pub fn update_with_effects(
+        &mut self,
+        ctx: &Context,
+        key: FrameKey,
+        color_key: (i16, i16, i16),
+        blur_key: (u8, u16),
+        image: impl Into<egui::ImageData>,
+    ) {
+        if self.is_up_to_date(key, color_key, blur_key) {
             return;
         }
         match &mut self.handle {
@@ -162,6 +190,7 @@ impl PreviewTexture {
         }
         self.last_key = Some(key);
         self.last_color = color_key;
+        self.last_blur = blur_key;
         self.has_frame = true;
     }
 
@@ -178,6 +207,7 @@ impl PreviewTexture {
         }
         self.last_key = None;
         self.last_color = (0, 1000, 1000);
+        self.last_blur = (0, 0);
         self.has_frame = true;
     }
 
@@ -189,15 +219,21 @@ impl PreviewTexture {
         self.last_color
     }
 
+    pub fn current_blur_key(&self) -> (u8, u16) {
+        self.last_blur
+    }
+
     pub fn clear(&mut self) {
         self.last_key = None;
         self.last_color = (0, 1000, 1000);
+        self.last_blur = (0, 0);
         self.has_frame = false;
     }
 
     pub fn take_handle(&mut self) -> Option<TextureHandle> {
         self.last_key = None;
         self.last_color = (0, 1000, 1000);
+        self.last_blur = (0, 0);
         self.has_frame = false;
         self.handle.take()
     }

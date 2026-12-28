@@ -1,4 +1,5 @@
 use crate::model::*;
+use std::collections::HashSet;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -274,6 +275,80 @@ pub fn split_clip_at(
     right.fade_out_us = original.fade_out_us.min(right_dur);
     right.transition_in = None;
 
+    let split_local_us = left_dur;
+    left.keyframes = ClipKeyframes::default();
+    right.keyframes = ClipKeyframes::default();
+    for prop in ClipKeyframes::ALL_PROPS {
+        let orig_track = original.keyframes.track(prop);
+        if orig_track.is_empty() {
+            continue;
+        }
+        let mut left_kfs: Vec<Keyframe> = orig_track
+            .iter()
+            .copied()
+            .filter(|kf| kf.time_us <= split_local_us)
+            .collect();
+        let mut right_kfs: Vec<Keyframe> = orig_track
+            .iter()
+            .copied()
+            .filter(|kf| kf.time_us >= split_local_us)
+            .map(|kf| Keyframe {
+                time_us: kf.time_us - split_local_us,
+                value: kf.value,
+                easing: kf.easing,
+            })
+            .collect();
+
+        let has_before = orig_track.iter().any(|kf| kf.time_us < split_local_us);
+        let has_after = orig_track.iter().any(|kf| kf.time_us > split_local_us);
+        if has_before && has_after {
+            let val = original.keyframes.evaluate(prop, split_local_us, 0.0);
+            let prev_easing = orig_track
+                .iter()
+                .rev()
+                .find(|kf| kf.time_us < split_local_us)
+                .map(|kf| kf.easing)
+                .unwrap_or(Easing::Linear);
+            if !left_kfs
+                .iter()
+                .any(|kf| (kf.time_us - split_local_us).abs() <= 1)
+            {
+                left_kfs.push(Keyframe {
+                    time_us: split_local_us,
+                    value: val,
+                    easing: Easing::Linear,
+                });
+            }
+            if !right_kfs.iter().any(|kf| kf.time_us.abs() <= 1) {
+                right_kfs.insert(
+                    0,
+                    Keyframe {
+                        time_us: 0,
+                        value: val,
+                        easing: prev_easing,
+                    },
+                );
+            }
+        }
+        if left_kfs.is_empty() {
+            left_kfs.push(Keyframe {
+                time_us: 0,
+                value: orig_track[0].value,
+                easing: Easing::Linear,
+            });
+        }
+        if right_kfs.is_empty() {
+            right_kfs.push(Keyframe {
+                time_us: 0,
+                value: orig_track.last().unwrap().value,
+                easing: Easing::Linear,
+            });
+        }
+
+        *left.keyframes.track_mut(prop) = left_kfs;
+        *right.keyframes.track_mut(prop) = right_kfs;
+    }
+
     let left_id = left.id;
     let right_id = right.id;
 
@@ -325,6 +400,11 @@ pub fn trim_clip_left(
         clip.timeline_start_us = (old_start + delta).max(0);
     }
     clip.duration_us = (old_end - clip.timeline_start_us).max(MIN_CLIP_DURATION_US);
+    let actual_delta = clip.timeline_start_us - old_start;
+    if actual_delta != 0 {
+        clip.keyframes
+            .shift_on_left_trim(actual_delta, clip.duration_us);
+    }
     clamp_clip_fades(clip);
     Ok(())
 }
@@ -404,6 +484,280 @@ pub fn delete_clip(project: &mut Project, clip_id: Uuid) -> Result<Clip, CoreErr
         ));
     }
     Ok(project.tracks[track_idx].clips.remove(clip_idx))
+}
+
+/// Deletes all specified clips on unlocked tracks and closes the resulting gaps on each
+/// affected track while preserving downstream overlaps/crossfades.
+/// Returns the total number of clips deleted.
+pub fn ripple_delete_clips(project: &mut Project, clip_ids: &[Uuid]) -> usize {
+    if clip_ids.is_empty() {
+        return 0;
+    }
+    let id_set: HashSet<Uuid> = clip_ids.iter().copied().collect();
+    let mut total_deleted = 0usize;
+
+    for track in &mut project.tracks {
+        if track.locked {
+            continue;
+        }
+        let mut deleted = Vec::new();
+        let mut kept = Vec::new();
+        for clip in track.clips.drain(..) {
+            if id_set.contains(&clip.id) {
+                deleted.push(clip);
+            } else {
+                kept.push(clip);
+            }
+        }
+        if deleted.is_empty() {
+            track.clips = kept;
+            continue;
+        }
+        deleted.sort_by_key(|c| c.timeline_start_us);
+        kept.sort_by_key(|c| c.timeline_start_us);
+        total_deleted += deleted.len();
+
+        // Merge overlapping or adjacent deleted intervals into sorted disjoint spans.
+        let mut deleted_spans: Vec<(TimeUs, TimeUs)> = Vec::new();
+        for d in &deleted {
+            let start = d.timeline_start_us;
+            let end = d.timeline_end_us();
+            if let Some(last) = deleted_spans.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            deleted_spans.push((start, end));
+        }
+
+        // Collapse spans from rightmost to leftmost so earlier shifts don't invalidate later ones.
+        for (d_start, d_end) in deleted_spans.into_iter().rev() {
+            let prev_end = kept
+                .iter()
+                .filter(|k| k.timeline_start_us < d_start)
+                .map(|k| k.timeline_end_us())
+                .max()
+                .unwrap_or(0);
+            let eff_start = d_start.max(prev_end);
+            let next_start = kept
+                .iter()
+                .filter(|k| k.timeline_start_us >= d_start)
+                .map(|k| k.timeline_start_us)
+                .min();
+            let eff_end = match next_start {
+                Some(ns) => d_end.min(ns),
+                None => d_end,
+            };
+            let shift = (eff_end - eff_start).max(0);
+            if shift > 0 {
+                for k in &mut kept {
+                    if k.timeline_start_us >= d_start {
+                        k.timeline_start_us = (k.timeline_start_us - shift).max(0);
+                    }
+                }
+            }
+        }
+
+        track.clips = kept;
+        sync_track_transitions(track, false);
+    }
+
+    total_deleted
+}
+
+/// Returns the `(gap_start, gap_end)` interval at `time_us` on `track_idx` if `time_us`
+/// falls inside an empty gap bounded on the right by a clip on an unlocked track.
+pub fn gap_at(project: &Project, track_idx: usize, time_us: TimeUs) -> Option<(TimeUs, TimeUs)> {
+    if time_us < 0 {
+        return None;
+    }
+    let track = project.tracks.get(track_idx)?;
+    if track.locked {
+        return None;
+    }
+    if track
+        .clips
+        .iter()
+        .any(|c| c.timeline_start_us <= time_us && time_us < c.timeline_end_us())
+    {
+        return None;
+    }
+    let next_start = track
+        .clips
+        .iter()
+        .filter(|c| c.timeline_start_us > time_us)
+        .map(|c| c.timeline_start_us)
+        .min()?;
+    let prev_end = track
+        .clips
+        .iter()
+        .filter(|c| c.timeline_end_us() <= time_us)
+        .map(|c| c.timeline_end_us())
+        .max()
+        .unwrap_or(0);
+    if next_start > prev_end {
+        Some((prev_end, next_start))
+    } else {
+        None
+    }
+}
+
+/// Closes only the gap containing `time_us` on `track_idx`, shifting clips at or after
+/// the gap's end left by the gap duration. Returns the shift applied (`0` if no gap).
+pub fn close_gap_at(
+    project: &mut Project,
+    track_idx: usize,
+    time_us: TimeUs,
+) -> Result<TimeUs, CoreError> {
+    let track = project
+        .tracks
+        .get(track_idx)
+        .ok_or(CoreError::InvalidTrack(track_idx))?;
+    if track.locked {
+        return Err(CoreError::TrackLocked(track.name.clone()));
+    }
+    if let Some((gap_start, gap_end)) = gap_at(project, track_idx, time_us) {
+        let shift = gap_end - gap_start;
+        let track = &mut project.tracks[track_idx];
+        for c in &mut track.clips {
+            if c.timeline_start_us >= gap_end {
+                c.timeline_start_us = (c.timeline_start_us - shift).max(0);
+            }
+        }
+        sync_track_transitions(track, false);
+        Ok(shift)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Trims the start (left edge) of `clip_id` to `playhead_us`.
+/// When `ripple` is true, shifts the trimmed clip and following clips on the same track
+/// left by the trimmed delta. Returns the delta trimmed (`0` if playhead is out of range).
+pub fn trim_clip_start_to_playhead(
+    project: &mut Project,
+    clip_id: Uuid,
+    playhead_us: TimeUs,
+    ripple: bool,
+) -> Result<TimeUs, CoreError> {
+    let (track_idx, clip_idx) = find_clip_indices(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(
+            project.tracks[track_idx].name.clone(),
+        ));
+    }
+    let old_start = project.tracks[track_idx].clips[clip_idx].timeline_start_us;
+    let old_end = project.tracks[track_idx].clips[clip_idx].timeline_end_us();
+    if playhead_us <= old_start || playhead_us > old_end - MIN_CLIP_DURATION_US {
+        return Ok(0);
+    }
+
+    trim_clip_left(project, clip_id, playhead_us)?;
+
+    let new_start = project.tracks[track_idx]
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .map(|c| c.timeline_start_us)
+        .unwrap_or(old_start);
+    let delta = new_start - old_start;
+    if ripple && delta > 0 {
+        for c in &mut project.tracks[track_idx].clips {
+            if c.id == clip_id || c.timeline_start_us >= old_start {
+                c.timeline_start_us = (c.timeline_start_us - delta).max(0);
+            }
+        }
+    }
+    sync_track_transitions(&mut project.tracks[track_idx], false);
+    Ok(delta)
+}
+
+/// Trims the end (right edge) of `clip_id` to `playhead_us`.
+/// When `ripple` is true, shifts following clips on the same track left by the trimmed delta.
+/// Returns the delta trimmed (`0` if playhead is out of range).
+pub fn trim_clip_end_to_playhead(
+    project: &mut Project,
+    clip_id: Uuid,
+    playhead_us: TimeUs,
+    ripple: bool,
+) -> Result<TimeUs, CoreError> {
+    let (track_idx, clip_idx) = find_clip_indices(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(
+            project.tracks[track_idx].name.clone(),
+        ));
+    }
+    let old_start = project.tracks[track_idx].clips[clip_idx].timeline_start_us;
+    let old_end = project.tracks[track_idx].clips[clip_idx].timeline_end_us();
+    if playhead_us < old_start + MIN_CLIP_DURATION_US || playhead_us >= old_end {
+        return Ok(0);
+    }
+
+    trim_clip_right(project, clip_id, playhead_us)?;
+
+    let new_end = project.tracks[track_idx]
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .map(|c| c.timeline_end_us())
+        .unwrap_or(old_end);
+    let delta = old_end - new_end;
+    if ripple && delta > 0 {
+        let clips = &mut project.tracks[track_idx].clips;
+        let max_unshifted_end = clips
+            .iter()
+            .filter(|c| c.id != clip_id && c.timeline_start_us < new_end)
+            .map(|c| c.timeline_end_us())
+            .max()
+            .unwrap_or(new_end);
+        let min_shifted_start = clips
+            .iter()
+            .filter(|c| c.id != clip_id && c.timeline_start_us >= new_end)
+            .map(|c| c.timeline_start_us)
+            .min();
+        let actual_shift = if let Some(ms) = min_shifted_start {
+            delta.min((ms - max_unshifted_end).max(0))
+        } else {
+            0
+        };
+        if actual_shift > 0 {
+            for c in clips.iter_mut() {
+                if c.id != clip_id && c.timeline_start_us >= new_end {
+                    c.timeline_start_us = (c.timeline_start_us - actual_shift).max(0);
+                }
+            }
+        }
+    }
+    sync_track_transitions(&mut project.tracks[track_idx], false);
+    Ok(delta)
+}
+
+/// Finds the nearest edit point (0, clip start/end across all tracks, or marker)
+/// strictly after `playhead_us` when `forward` is true, or strictly before when false.
+pub fn adjacent_edit_point(project: &Project, playhead_us: TimeUs, forward: bool) -> Option<TimeUs> {
+    let mut best: Option<TimeUs> = None;
+    let mut consider = |t: TimeUs| {
+        if forward {
+            if t > playhead_us && best.is_none_or(|b| t < b) {
+                best = Some(t);
+            }
+        } else if t < playhead_us && best.is_none_or(|b| t > b) {
+            best = Some(t);
+        }
+    };
+
+    consider(0);
+    for track in &project.tracks {
+        for clip in &track.clips {
+            consider(clip.timeline_start_us);
+            consider(clip.timeline_end_us());
+        }
+    }
+    for m in &project.markers {
+        consider(m.time_us);
+    }
+    best
 }
 
 /// Closes empty horizontal gaps to the left on `track_idx` by shifting clips flush against
@@ -608,10 +962,17 @@ pub fn detach_clip_audio(project: &mut Project, clip_id: Uuid) -> Result<Uuid, C
         audio_denoise: orig.audio_denoise,
         audio_normalize: orig.audio_normalize,
         color_adjust: ColorAdjust::default(),
+        blur_kind: BlurKind::None,
+        blur_strength: 0.0,
+        keyframes: ClipKeyframes {
+            volume: orig.keyframes.volume.clone(),
+            ..ClipKeyframes::default()
+        },
     };
     let audio_clip_id = audio_clip.id;
 
     project.tracks[src_ti].clips[src_ci].audio_detached = true;
+    project.tracks[src_ti].clips[src_ci].keyframes.volume.clear();
     let target_track = &mut project.tracks[target_ti];
     target_track.clips.push(audio_clip);
     target_track.clips.sort_by_key(|c| c.timeline_start_us);
@@ -714,6 +1075,7 @@ pub fn reattach_clip_audio(
         target.audio_normalize = a_clip.audio_normalize;
         target.fade_in_us = target.fade_in_us.max(a_clip.fade_in_us);
         target.fade_out_us = target.fade_out_us.max(a_clip.fade_out_us);
+        target.keyframes.volume = a_clip.keyframes.volume;
         clamp_clip_fades(target);
     }
     project.tracks[a_ti].clips.remove(a_ci);
@@ -815,6 +1177,9 @@ impl Project {
                         })
                     }
                 });
+                if trim_left > 0 || c.duration_us < clip.duration_us {
+                    c.keyframes.shift_on_left_trim(trim_left, c.duration_us);
+                }
                 clamp_clip_fades(&mut c);
                 new_track.clips.push(c);
             }
@@ -846,6 +1211,7 @@ pub fn project_isolated_clip(project: &Project, clip_id: Uuid) -> Option<Project
     single_track.clips.clear();
     single_track.hidden = false;
     single_track.muted = false;
+    single_track.solo = false;
 
     let mut isolated = clip.clone();
     isolated.timeline_start_us = 0;
@@ -1211,7 +1577,7 @@ pub fn active_visual_clips_at(project: &Project, time_us: TimeUs) -> Vec<ActiveV
     let mut result = Vec::new();
     // Iterate tracks in reverse because track 0 is top-most (T1), last video track is bottom (V1)
     for (ti, track) in project.tracks.iter().enumerate().rev() {
-        if track.hidden || track.kind == TrackKind::Audio {
+        if !project.is_track_visually_active(ti) {
             continue;
         }
         let mut active: Vec<&Clip> = track
@@ -2466,5 +2832,699 @@ mod tests {
         assert_eq!(bad_crop.clamped_crop(), (0.0, 0.0, 0.0, 0.25));
         assert_eq!(format_timecode(secs_to_us(1.0), f64::NAN), "00:00:01:00");
         assert_eq!(format_timecode(secs_to_us(1.0), f64::INFINITY), "00:00:01:00");
+    }
+
+    #[test]
+    fn test_track_solo_visibility_audibility_and_serde() {
+        // Backward-compatible deserialization without `solo` field.
+        let legacy_track_json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Video 1",
+            "kind": "Video",
+            "muted": false,
+            "hidden": false,
+            "locked": false,
+            "clips": []
+        }"#;
+        let legacy_track: Track =
+            serde_json::from_str(legacy_track_json).expect("legacy track must decode");
+        assert!(!legacy_track.solo);
+
+        let mut project = Project::new_default("SoloTest");
+        let v2_idx = insert_track_at(&mut project, 1, TrackKind::Video);
+        let t1_idx = project.first_track_index(TrackKind::Text).unwrap();
+        let v1_idx = project.tracks.iter().position(|t| t.name == "Video 1").unwrap();
+        let a1_idx = project.first_track_index(TrackKind::Audio).unwrap();
+
+        let a1 = sample_asset("v1", 5.0);
+        let a2 = sample_asset("v2", 5.0);
+        let (id1, id2) = (a1.id, a2.id);
+        project.assets.extend([a1, a2]);
+
+        let c_v1 = add_media_clip_to_track(&mut project, v1_idx, id1, 0).unwrap();
+        let c_v2 = add_media_clip_to_track(&mut project, v2_idx, id2, 0).unwrap();
+        let c_t1 = add_text_clip_to_track(
+            &mut project,
+            t1_idx,
+            "Title",
+            TextStyle::title_center("Hi"),
+            0,
+            secs_to_us(5.0),
+        )
+        .unwrap();
+
+        // No solo: all visual tracks active, Video/Audio audible, Text not audible.
+        assert!(project.is_track_visually_active(t1_idx));
+        assert!(project.is_track_visually_active(v2_idx));
+        assert!(project.is_track_visually_active(v1_idx));
+        assert!(!project.is_track_visually_active(a1_idx));
+        assert!(!project.is_track_visually_active(99));
+
+        assert!(!project.is_track_audible(t1_idx));
+        assert!(project.is_track_audible(v2_idx));
+        assert!(project.is_track_audible(v1_idx));
+        assert!(project.is_track_audible(a1_idx));
+        assert!(!project.is_track_audible(99));
+
+        // Solo Video 2:
+        // - Visual: Video 1 is suppressed, Video 2 active, Text 1 still active (different kind).
+        // - Audio: cross-Video/Audio solo silences Video 1 and Audio 1.
+        project.tracks[v2_idx].solo = true;
+        assert!(project.is_track_visually_active(t1_idx));
+        assert!(project.is_track_visually_active(v2_idx));
+        assert!(!project.is_track_visually_active(v1_idx));
+        assert!(!project.is_track_visually_active(a1_idx));
+
+        assert!(project.is_track_audible(v2_idx));
+        assert!(!project.is_track_audible(v1_idx));
+        assert!(!project.is_track_audible(a1_idx));
+
+        let active_ids: Vec<Uuid> = active_visual_clips_at(&project, secs_to_us(1.0))
+            .into_iter()
+            .map(|c| c.clip.id)
+            .collect();
+        assert_eq!(active_ids, vec![c_v2, c_t1]);
+        assert!(!active_ids.contains(&c_v1));
+
+        // Hidden/muted override solo.
+        project.tracks[v2_idx].hidden = true;
+        project.tracks[v2_idx].muted = true;
+        assert!(!project.is_track_visually_active(v2_idx));
+        assert!(!project.is_track_audible(v2_idx));
+        assert!(!project.is_track_visually_active(v1_idx));
+        assert!(!project.is_track_audible(a1_idx));
+        assert!(active_visual_clips_at(&project, secs_to_us(1.0))
+            .into_iter()
+            .all(|c| c.clip.id == c_t1));
+
+        // Solo on Audio track silences Video tracks for audio, but does NOT affect visual tracks.
+        project.tracks[v2_idx].solo = false;
+        project.tracks[v2_idx].hidden = false;
+        project.tracks[v2_idx].muted = false;
+        project.tracks[a1_idx].solo = true;
+        assert!(project.is_track_visually_active(v1_idx));
+        assert!(project.is_track_visually_active(v2_idx));
+        assert!(project.is_track_audible(a1_idx));
+        assert!(!project.is_track_audible(v1_idx));
+        assert!(!project.is_track_audible(v2_idx));
+
+        // project_isolated_clip clears solo.
+        project.tracks[v1_idx].solo = true;
+        let isolated = project_isolated_clip(&project, c_v1).unwrap();
+        assert!(!isolated.tracks[0].solo);
+    }
+
+    #[test]
+    fn test_ripple_delete_clips() {
+        let mut project = Project::new_default("RippleDelete");
+        let a1 = sample_asset("c1", 2.0);
+        let a2 = sample_asset("c2", 3.0);
+        let a3 = sample_asset("c3", 4.0);
+        let a4 = sample_asset("c4", 4.0);
+        let (id1, id2, id3, id4) = (a1.id, a2.id, a3.id, a4.id);
+        project.assets.extend([a1, a2, a3, a4]);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = add_media_clip_to_track(&mut project, v1, id1, 0).unwrap(); // 0..2
+        let c2 = add_media_clip_to_track(&mut project, v1, id2, secs_to_us(2.0)).unwrap(); // 2..5
+        let c3 = add_media_clip_to_track(&mut project, v1, id3, secs_to_us(5.0)).unwrap(); // 5..9
+        let c4 = add_media_clip_to_track(&mut project, v1, id4, secs_to_us(8.0)).unwrap(); // 8..12 (1s crossfade)
+        project.find_clip_mut(c4).unwrap().1.transition_in = Some(ClipTransition {
+            kind: TransitionKind::Crossfade,
+            duration_us: secs_to_us(1.0),
+        });
+
+        // Delete middle clip c2: c3 & c4 shift left by 3s, preserving 1s crossfade between c3 and c4.
+        let deleted = ripple_delete_clips(&mut project, &[c2]);
+        assert_eq!(deleted, 1);
+        assert!(project.find_clip(c2).is_none());
+        assert_eq!(project.find_clip(c1).unwrap().1.timeline_start_us, 0);
+        assert_eq!(
+            project.find_clip(c3).unwrap().1.timeline_start_us,
+            secs_to_us(2.0)
+        );
+        assert_eq!(
+            project.find_clip(c4).unwrap().1.timeline_start_us,
+            secs_to_us(5.0)
+        );
+        assert_eq!(
+            project.find_clip(c4).unwrap().1.transition_in,
+            Some(ClipTransition {
+                kind: TransitionKind::Crossfade,
+                duration_us: secs_to_us(1.0),
+            })
+        );
+
+        // Multi-clip delete of c1 and c3: c4 shifts to 0.
+        let deleted2 = ripple_delete_clips(&mut project, &[c1, c3]);
+        assert_eq!(deleted2, 2);
+        assert_eq!(project.find_clip(c4).unwrap().1.timeline_start_us, 0);
+        assert_eq!(project.find_clip(c4).unwrap().1.transition_in, None);
+
+        // Locked track is skipped.
+        project.tracks[v1].locked = true;
+        assert_eq!(ripple_delete_clips(&mut project, &[c4]), 0);
+        assert!(project.find_clip(c4).is_some());
+    }
+
+    #[test]
+    fn test_gap_at_and_close_gap_at() {
+        let mut project = Project::new_default("GapAtTest");
+        let a1 = sample_asset("c1", 3.0);
+        let a2 = sample_asset("c2", 2.0);
+        let (id1, id2) = (a1.id, a2.id);
+        project.assets.extend([a1, a2]);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        let c1 = add_media_clip_to_track(&mut project, v1, id1, secs_to_us(2.0)).unwrap(); // 2..5
+        let c2 = add_media_clip_to_track(&mut project, v1, id2, secs_to_us(8.0)).unwrap(); // 8..10
+
+        // Negative time -> None
+        assert_eq!(gap_at(&project, v1, -1), None);
+        // Leading gap [0, 2s)
+        assert_eq!(gap_at(&project, v1, secs_to_us(1.0)), Some((0, secs_to_us(2.0))));
+        // On clip c1 -> None / 0
+        assert_eq!(gap_at(&project, v1, secs_to_us(3.0)), None);
+        assert_eq!(close_gap_at(&mut project, v1, secs_to_us(3.0)).unwrap(), 0);
+        // Gap between c1 and c2 -> [5s, 8s)
+        assert_eq!(
+            gap_at(&project, v1, secs_to_us(6.0)),
+            Some((secs_to_us(5.0), secs_to_us(8.0)))
+        );
+        // Trailing space after c2 -> None / 0
+        assert_eq!(gap_at(&project, v1, secs_to_us(12.0)), None);
+        assert_eq!(close_gap_at(&mut project, v1, secs_to_us(12.0)).unwrap(), 0);
+
+        // Close gap between c1 and c2 only: c1 stays at 2s, c2 shifts to 5s.
+        let shift = close_gap_at(&mut project, v1, secs_to_us(6.5)).unwrap();
+        assert_eq!(shift, secs_to_us(3.0));
+        assert_eq!(
+            project.find_clip(c1).unwrap().1.timeline_start_us,
+            secs_to_us(2.0)
+        );
+        assert_eq!(
+            project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(5.0)
+        );
+
+        // Close leading gap: both shift left by 2s.
+        let lead_shift = close_gap_at(&mut project, v1, secs_to_us(0.5)).unwrap();
+        assert_eq!(lead_shift, secs_to_us(2.0));
+        assert_eq!(project.find_clip(c1).unwrap().1.timeline_start_us, 0);
+        assert_eq!(
+            project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(3.0)
+        );
+
+        // Locked track returns TrackLocked.
+        project.tracks[v1].locked = true;
+        assert_eq!(gap_at(&project, v1, 0), None);
+        assert!(matches!(
+            close_gap_at(&mut project, v1, 0),
+            Err(CoreError::TrackLocked(_))
+        ));
+        // Invalid track returns InvalidTrack.
+        assert!(matches!(
+            close_gap_at(&mut project, 99, 0),
+            Err(CoreError::InvalidTrack(99))
+        ));
+    }
+
+    #[test]
+    fn test_trim_clip_to_playhead_q_and_w() {
+        let mut project = Project::new_default("QWTrim");
+        let a1 = sample_asset("c1", 10.0);
+        let a2 = sample_asset("c2", 4.0);
+        let (id1, id2) = (a1.id, a2.id);
+        project.assets.extend([a1, a2]);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        // c1: 0..5s at speed 2.0 (10s source), c2: 5..9s
+        let c1 = add_media_clip_to_track(&mut project, v1, id1, 0).unwrap();
+        {
+            let clip = project.find_clip_mut(c1).unwrap().1;
+            clip.speed = 2.0;
+            clip.duration_us = secs_to_us(5.0);
+        }
+        let c2 = add_media_clip_to_track(&mut project, v1, id2, secs_to_us(5.0)).unwrap();
+
+        // Q guard: playhead at start or too close to end -> 0
+        assert_eq!(trim_clip_start_to_playhead(&mut project, c1, 0, true).unwrap(), 0);
+        assert_eq!(
+            trim_clip_start_to_playhead(&mut project, c1, secs_to_us(4.95), true).unwrap(),
+            0
+        );
+
+        // Q with ripple=true at 1.0s: trims 1.0s timeline (2.0s source), shifts c1 to 0 and c2 to 4.0s
+        let d1 = trim_clip_start_to_playhead(&mut project, c1, secs_to_us(1.0), true).unwrap();
+        assert_eq!(d1, secs_to_us(1.0));
+        let clip1 = project.find_clip(c1).unwrap().1;
+        assert_eq!(clip1.timeline_start_us, 0);
+        assert_eq!(clip1.duration_us, secs_to_us(4.0));
+        assert_eq!(clip1.source_in_us, secs_to_us(2.0));
+        assert_eq!(
+            project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(4.0)
+        );
+
+        // Q with ripple=false at 1.0s: leaves gap [0, 1.0s), c2 stays at 4.0s
+        let d2 = trim_clip_start_to_playhead(&mut project, c1, secs_to_us(1.0), false).unwrap();
+        assert_eq!(d2, secs_to_us(1.0));
+        let clip1 = project.find_clip(c1).unwrap().1;
+        assert_eq!(clip1.timeline_start_us, secs_to_us(1.0));
+        assert_eq!(clip1.duration_us, secs_to_us(3.0));
+        assert_eq!(clip1.source_in_us, secs_to_us(4.0));
+        assert_eq!(
+            project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(4.0)
+        );
+
+        // W guard: playhead too close to start or at/past end -> 0
+        assert_eq!(
+            trim_clip_end_to_playhead(&mut project, c1, secs_to_us(1.05), true).unwrap(),
+            0
+        );
+        assert_eq!(
+            trim_clip_end_to_playhead(&mut project, c1, secs_to_us(4.0), true).unwrap(),
+            0
+        );
+
+        // W with ripple=true at 3.0s: c1 ends at 3.0s (dur 2.0s), c2 shifts left by 1.0s to 3.0s
+        let d3 = trim_clip_end_to_playhead(&mut project, c1, secs_to_us(3.0), true).unwrap();
+        assert_eq!(d3, secs_to_us(1.0));
+        assert_eq!(
+            project.find_clip(c1).unwrap().1.duration_us,
+            secs_to_us(2.0)
+        );
+        assert_eq!(
+            project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(3.0)
+        );
+
+        // W with ripple=false at 2.0s: c1 ends at 2.0s, c2 stays at 3.0s
+        let d4 = trim_clip_end_to_playhead(&mut project, c1, secs_to_us(2.0), false).unwrap();
+        assert_eq!(d4, secs_to_us(1.0));
+        assert_eq!(
+            project.find_clip(c1).unwrap().1.duration_us,
+            secs_to_us(1.0)
+        );
+        assert_eq!(
+            project.find_clip(c2).unwrap().1.timeline_start_us,
+            secs_to_us(3.0)
+        );
+    }
+
+    #[test]
+    fn test_adjacent_edit_point() {
+        let mut project = Project::new_default("AdjacentEdits");
+        let a1 = sample_asset("c1", 4.0);
+        let a2 = sample_asset("c2", 3.0);
+        let (id1, id2) = (a1.id, a2.id);
+        project.assets.extend([a1, a2]);
+
+        let v1 = project.first_track_index(TrackKind::Video).unwrap();
+        add_media_clip_to_track(&mut project, v1, id1, secs_to_us(2.0)).unwrap(); // 2..6
+        add_media_clip_to_track(&mut project, v1, id2, secs_to_us(8.0)).unwrap(); // 8..11
+        add_marker(&mut project, secs_to_us(5.0), "M1");
+
+        // Forward sequence: 0 -> 2 -> 5 -> 6 -> 8 -> 11 -> None
+        assert_eq!(adjacent_edit_point(&project, 0, true), Some(secs_to_us(2.0)));
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(2.0), true),
+            Some(secs_to_us(5.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(5.0), true),
+            Some(secs_to_us(6.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(6.0), true),
+            Some(secs_to_us(8.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(8.0), true),
+            Some(secs_to_us(11.0))
+        );
+        assert_eq!(adjacent_edit_point(&project, secs_to_us(11.0), true), None);
+
+        // Backward sequence: 12 -> 11 -> 8 -> 6 -> 5 -> 2 -> 0 -> None
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(12.0), false),
+            Some(secs_to_us(11.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(11.0), false),
+            Some(secs_to_us(8.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(8.0), false),
+            Some(secs_to_us(6.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(6.0), false),
+            Some(secs_to_us(5.0))
+        );
+        assert_eq!(
+            adjacent_edit_point(&project, secs_to_us(5.0), false),
+            Some(secs_to_us(2.0))
+        );
+        assert_eq!(adjacent_edit_point(&project, secs_to_us(2.0), false), Some(0));
+        assert_eq!(adjacent_edit_point(&project, 0, false), None);
+    }
+
+    #[test]
+    fn test_clip_extract_and_apply_attributes() {
+        let a1 = sample_asset("src", 5.0);
+        let a2 = sample_asset("dst", 8.0);
+        let mut src = Clip::new_media(&a1, secs_to_us(1.0));
+        src.transform = ClipTransform {
+            scale: 1.5,
+            pos_x: 0.2,
+            pos_y: -0.1,
+            rotation_deg: 15.0,
+            flip_h: true,
+            flip_v: false,
+            crop_left: 0.05,
+            crop_right: 0.05,
+            crop_top: 0.0,
+            crop_bottom: 0.1,
+        };
+        src.color_adjust = ColorAdjust {
+            brightness: 0.1,
+            contrast: 1.25,
+            saturation: 0.9,
+        };
+        src.opacity = 0.75;
+        src.volume = 0.5;
+        src.audio_denoise = true;
+        src.audio_normalize = true;
+        src.speed = 2.0;
+        src.fade_in_us = secs_to_us(0.5);
+        src.fade_out_us = secs_to_us(0.5);
+
+        let mut dst = Clip::new_media(&a2, secs_to_us(10.0));
+        dst.source_in_us = secs_to_us(2.0);
+        dst.duration_us = secs_to_us(6.0);
+        dst.speed = 1.25;
+        dst.fade_in_us = secs_to_us(0.2);
+        dst.fade_out_us = secs_to_us(0.3);
+        dst.audio_detached = true;
+        dst.transition_in = Some(ClipTransition {
+            kind: TransitionKind::Crossfade,
+            duration_us: secs_to_us(0.4),
+        });
+
+        let orig_id = dst.id;
+        let orig_label = dst.label.clone();
+        let orig_content = dst.content.clone();
+        let orig_start = dst.timeline_start_us;
+        let orig_src_in = dst.source_in_us;
+        let orig_dur = dst.duration_us;
+        let orig_speed = dst.speed;
+        let orig_fi = dst.fade_in_us;
+        let orig_fo = dst.fade_out_us;
+        let orig_tr = dst.transition_in;
+        let orig_detached = dst.audio_detached;
+
+        let attrs = src.extract_attributes();
+        dst.apply_attributes(&attrs);
+
+        // 6 attribute fields copied
+        assert_eq!(dst.transform, src.transform);
+        assert_eq!(dst.color_adjust, src.color_adjust);
+        assert_eq!(dst.opacity, src.opacity);
+        assert_eq!(dst.volume, src.volume);
+        assert_eq!(dst.audio_denoise, src.audio_denoise);
+        assert_eq!(dst.audio_normalize, src.audio_normalize);
+
+        // Identity/timing/fades/etc. preserved
+        assert_eq!(dst.id, orig_id);
+        assert_eq!(dst.label, orig_label);
+        assert_eq!(dst.content, orig_content);
+        assert_eq!(dst.timeline_start_us, orig_start);
+        assert_eq!(dst.source_in_us, orig_src_in);
+        assert_eq!(dst.duration_us, orig_dur);
+        assert_eq!(dst.speed, orig_speed);
+        assert_eq!(dst.fade_in_us, orig_fi);
+        assert_eq!(dst.fade_out_us, orig_fo);
+        assert_eq!(dst.transition_in, orig_tr);
+        assert_eq!(dst.audio_detached, orig_detached);
+    }
+
+    #[test]
+    fn test_split_clip_at_crossing_keyframes() {
+        let mut project = Project::new_default("SplitKF");
+        let asset = sample_asset("clip", 6.0);
+        let asset_id = asset.id;
+        project.assets.push(asset);
+        let v_idx = project.first_track_index(TrackKind::Video).unwrap();
+        let clip_id = add_media_clip_to_track(&mut project, v_idx, asset_id, secs_to_us(1.0)).unwrap();
+
+        {
+            let (_, clip) = project.find_clip_mut(clip_id).unwrap();
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosX, 0, 0.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosX, secs_to_us(4.0), 1.0, Easing::EaseOut);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, secs_to_us(1.0), 1.0, Easing::EaseIn);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, secs_to_us(3.0), 2.0, Easing::Linear);
+        }
+
+        // Split at timeline 3.0s -> local 2.0s (midpoint of both animations)
+        let (left_id, right_id) = split_clip_at(&mut project, clip_id, secs_to_us(3.0)).unwrap();
+        let (_, left) = project.find_clip(left_id).unwrap();
+        let (_, right) = project.find_clip(right_id).unwrap();
+
+        // PosX: 0.0 @ 0s -> 1.0 @ 4s (Linear) => boundary at 2s is 0.5
+        let l_px = left.keyframes.track(KeyframeProperty::PosX);
+        assert_eq!(l_px.len(), 2);
+        assert_eq!(l_px[0].time_us, 0);
+        assert_eq!(l_px[1].time_us, secs_to_us(2.0));
+        assert!((l_px[1].value - 0.5).abs() < 1e-5);
+
+        let r_px = right.keyframes.track(KeyframeProperty::PosX);
+        assert_eq!(r_px.len(), 2);
+        assert_eq!(r_px[0].time_us, 0);
+        assert!((r_px[0].value - 0.5).abs() < 1e-5);
+        assert_eq!(r_px[0].easing, Easing::Linear);
+        assert_eq!(r_px[1].time_us, secs_to_us(2.0));
+        assert!((r_px[1].value - 1.0).abs() < 1e-5);
+
+        // Scale: 1.0 @ 1s -> 2.0 @ 3s (EaseIn) => midpoint t=0.5 -> EaseIn(0.5)=0.25 -> value 1.25
+        let l_sc = left.keyframes.track(KeyframeProperty::Scale);
+        assert_eq!(l_sc.len(), 2);
+        assert_eq!(l_sc[0].time_us, secs_to_us(1.0));
+        assert_eq!(l_sc[1].time_us, secs_to_us(2.0));
+        assert!((l_sc[1].value - 1.25).abs() < 1e-5);
+
+        let r_sc = right.keyframes.track(KeyframeProperty::Scale);
+        assert_eq!(r_sc.len(), 2);
+        assert_eq!(r_sc[0].time_us, 0);
+        assert!((r_sc[0].value - 1.25).abs() < 1e-5);
+        assert_eq!(r_sc[0].easing, Easing::EaseIn);
+        assert_eq!(r_sc[1].time_us, secs_to_us(1.0));
+        assert!((r_sc[1].value - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_trim_clip_left_and_sliced_for_range_shift_keyframes() {
+        let mut project = Project::new_default("TrimKF");
+        let asset = sample_asset("clip", 6.0);
+        let asset_id = asset.id;
+        project.assets.push(asset);
+        let v_idx = project.first_track_index(TrackKind::Video).unwrap();
+        let clip_id = add_media_clip_to_track(&mut project, v_idx, asset_id, secs_to_us(1.0)).unwrap();
+
+        {
+            let (_, clip) = project.find_clip_mut(clip_id).unwrap();
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, 0, 0.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, secs_to_us(4.0), 1.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, secs_to_us(0.5), 0.2, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, secs_to_us(3.0), 0.8, Easing::Linear);
+        }
+
+        // Verify sliced_for_range trims left by 2.0s (range 3.0s..6.0s on clip starting at 1.0s)
+        let sliced = project.sliced_for_range(secs_to_us(3.0), secs_to_us(6.0));
+        let sliced_clip = &sliced.tracks[v_idx].clips[0];
+        let s_op = sliced_clip.keyframes.track(KeyframeProperty::Opacity);
+        assert_eq!(s_op.len(), 2);
+        assert_eq!(s_op[0].time_us, 0);
+        assert!((s_op[0].value - 0.5).abs() < 1e-5);
+        assert_eq!(s_op[1].time_us, secs_to_us(2.0));
+        assert!((s_op[1].value - 1.0).abs() < 1e-5);
+
+        // Trim left edge from 1.0s to 3.0s (delta = +2.0s, new duration = 4.0s)
+        trim_clip_left(&mut project, clip_id, secs_to_us(3.0)).unwrap();
+        let (_, trimmed) = project.find_clip(clip_id).unwrap();
+        assert_eq!(trimmed.timeline_start_us, secs_to_us(3.0));
+        assert_eq!(trimmed.duration_us, secs_to_us(4.0));
+
+        // Opacity crossed delta=2.0s => boundary kf inserted at 0 with value 0.5, original 4.0s shifted to 2.0s
+        let t_op = trimmed.keyframes.track(KeyframeProperty::Opacity);
+        assert_eq!(t_op.len(), 2);
+        assert_eq!(t_op[0].time_us, 0);
+        assert!((t_op[0].value - 0.5).abs() < 1e-5);
+        assert_eq!(t_op[1].time_us, secs_to_us(2.0));
+        assert!((t_op[1].value - 1.0).abs() < 1e-5);
+
+        // Volume: 0.2 @ 0.5s -> 0.8 @ 3.0s, crossed 2.0s (t = 1.5 / 2.5 = 0.6 -> 0.2 + 0.6*0.6 = 0.56)
+        let t_vol = trimmed.keyframes.track(KeyframeProperty::Volume);
+        assert_eq!(t_vol.len(), 2);
+        assert_eq!(t_vol[0].time_us, 0);
+        assert!((t_vol[0].value - 0.56).abs() < 1e-5);
+        assert_eq!(t_vol[1].time_us, secs_to_us(1.0));
+        assert!((t_vol[1].value - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_sliced_for_range_right_trim_synthesizes_end_keyframe() {
+        let mut project = Project::new_default("RightTrimKF");
+        let asset = sample_asset("clip", 6.0);
+        let asset_id = asset.id;
+        project.assets.push(asset);
+        let v_idx = project.first_track_index(TrackKind::Video).unwrap();
+        let clip_id = add_media_clip_to_track(&mut project, v_idx, asset_id, 0).unwrap();
+
+        {
+            let (_, clip) = project.find_clip_mut(clip_id).unwrap();
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, 0, 0.0, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, secs_to_us(4.0), 1.0, Easing::Linear);
+        }
+
+        // Right-only trim: range [0s, 2s) on clip [0s, 6s)
+        let sliced = project.sliced_for_range(0, secs_to_us(2.0));
+        let sc = &sliced.tracks[v_idx].clips[0];
+        assert_eq!(sc.duration_us, secs_to_us(2.0));
+        let op = sc.keyframes.track(KeyframeProperty::Opacity);
+        assert_eq!(op.len(), 2);
+        assert_eq!(op[0].time_us, 0);
+        assert!((op[0].value - 0.0).abs() < 1e-5);
+        assert_eq!(op[1].time_us, secs_to_us(2.0));
+        assert!((op[1].value - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_split_clip_at_single_sided_keyframes_preserves_held_values() {
+        let mut project = Project::new_default("SplitSingleSide");
+        let asset = sample_asset("clip", 6.0);
+        let asset_id = asset.id;
+        project.assets.push(asset);
+        let v_idx = project.first_track_index(TrackKind::Video).unwrap();
+        let clip_id = add_media_clip_to_track(&mut project, v_idx, asset_id, 0).unwrap();
+
+        {
+            let (_, clip) = project.find_clip_mut(clip_id).unwrap();
+            // All PosX keyframes on left side (< 3.0s)
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosX, secs_to_us(0.5), 0.1, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::PosX, secs_to_us(2.0), 0.7, Easing::Linear);
+            // All Scale keyframes on right side (> 3.0s)
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, secs_to_us(4.0), 1.4, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Scale, secs_to_us(5.0), 2.0, Easing::Linear);
+        }
+
+        let (left_id, right_id) = split_clip_at(&mut project, clip_id, secs_to_us(3.0)).unwrap();
+        let (_, left) = project.find_clip(left_id).unwrap();
+        let (_, right) = project.find_clip(right_id).unwrap();
+
+        // Right half must hold last PosX value (0.7) at t=0
+        let r_px = right.keyframes.track(KeyframeProperty::PosX);
+        assert_eq!(r_px.len(), 1);
+        assert_eq!(r_px[0].time_us, 0);
+        assert!((r_px[0].value - 0.7).abs() < 1e-5);
+
+        // Left half must hold first Scale value (1.4) at t=0
+        let l_sc = left.keyframes.track(KeyframeProperty::Scale);
+        assert_eq!(l_sc.len(), 1);
+        assert_eq!(l_sc[0].time_us, 0);
+        assert!((l_sc[0].value - 1.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_detach_and_reattach_clip_audio_preserves_volume_keyframes() {
+        let mut project = Project::new_default("DetachVolKF");
+        let asset = sample_asset("av", 5.0);
+        let asset_id = asset.id;
+        project.assets.push(asset);
+        let v_idx = project.first_track_index(TrackKind::Video).unwrap();
+        let v_id = add_media_clip_to_track(&mut project, v_idx, asset_id, 0).unwrap();
+
+        {
+            let (_, clip) = project.find_clip_mut(v_id).unwrap();
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, 0, 0.3, Easing::Linear);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, secs_to_us(2.0), 1.2, Easing::EaseOut);
+            clip.keyframes
+                .set_keyframe(KeyframeProperty::Opacity, 0, 0.5, Easing::Linear);
+        }
+
+        let a_id = detach_clip_audio(&mut project, v_id).unwrap();
+        {
+            let (_, v_clip) = project.find_clip(v_id).unwrap();
+            assert!(v_clip.audio_detached);
+            assert!(v_clip.keyframes.volume.is_empty());
+            assert_eq!(v_clip.keyframes.opacity.len(), 1);
+
+            let (_, a_clip) = project.find_clip(a_id).unwrap();
+            assert_eq!(a_clip.keyframes.volume.len(), 2);
+            assert!((a_clip.keyframes.volume[0].value - 0.3).abs() < 1e-5);
+            assert!((a_clip.keyframes.volume[1].value - 1.2).abs() < 1e-5);
+            assert!(a_clip.keyframes.opacity.is_empty());
+        }
+
+        // Edit audio clip volume keyframe and reattach
+        {
+            let (_, a_clip) = project.find_clip_mut(a_id).unwrap();
+            a_clip.keyframes
+                .set_keyframe(KeyframeProperty::Volume, secs_to_us(4.0), 0.8, Easing::Linear);
+        }
+
+        reattach_clip_audio(&mut project, v_id, a_id).unwrap();
+        let (_, v_clip) = project.find_clip(v_id).unwrap();
+        assert!(!v_clip.audio_detached);
+        assert_eq!(v_clip.keyframes.volume.len(), 3);
+        assert!((v_clip.keyframes.volume[2].value - 0.8).abs() < 1e-5);
+        assert_eq!(v_clip.keyframes.opacity.len(), 1);
+    }
+
+    #[test]
+    fn test_trim_clip_end_to_playhead_ripple_no_crossfade_collision() {
+        let mut project = Project::new_default("RippleNoCollide");
+        let a_asset = sample_asset("A", 4.0);
+        let b_asset = sample_asset("B", 2.0);
+        let c_asset = sample_asset("C", 3.0);
+        let (a_aid, b_aid, c_aid) = (a_asset.id, b_asset.id, c_asset.id);
+        project.assets.extend([a_asset, b_asset, c_asset]);
+
+        let v_idx = project.first_track_index(TrackKind::Video).unwrap();
+        // A: [0, 4s], B: [1.5s, 3.5s] (overlaps A across playhead=2.0s), C: [4s, 7s]
+        let a_id = add_media_clip_to_track(&mut project, v_idx, a_aid, 0).unwrap();
+        let b_id = add_media_clip_to_track(&mut project, v_idx, b_aid, secs_to_us(1.5)).unwrap();
+        let c_id = add_media_clip_to_track(&mut project, v_idx, c_aid, secs_to_us(4.0)).unwrap();
+
+        let delta = trim_clip_end_to_playhead(&mut project, a_id, secs_to_us(2.0), true).unwrap();
+        assert_eq!(delta, secs_to_us(2.0));
+
+        let (_, a) = project.find_clip(a_id).unwrap();
+        let (_, b) = project.find_clip(b_id).unwrap();
+        let (_, c) = project.find_clip(c_id).unwrap();
+        assert_eq!(a.timeline_end_us(), secs_to_us(2.0));
+        // B started before new_end (1.5s < 2.0s), stays at [1.5s, 3.5s]
+        assert_eq!(b.timeline_start_us, secs_to_us(1.5));
+        assert_eq!(b.timeline_end_us(), secs_to_us(3.5));
+        // C must stop at B's end (3.5s) instead of shifting by full delta=2.0s to 2.0s and colliding with B
+        assert_eq!(c.timeline_start_us, secs_to_us(3.5));
     }
 }
