@@ -4,8 +4,9 @@ A major feature release bringing **Linux x64 builds**, **keyframe animation**, *
 
 ## What's New
 
-### Linux x64 Support
-- Added official **Linux x64** CI and release packaging (`YuiCut-v1.1.0-linux-x64.tar.gz` + `.sha256`), built alongside the portable Windows x64 ZIP.
+### Linux x64 Support *(Experimental / Untested)*
+- Added **Linux x64** CI and release packaging (`YuiCut-v1.1.0-linux-x64.tar.gz` + `.sha256`), built alongside the portable Windows x64 ZIP.
+- **Note:** YuiCut is developed and tested on **Windows**. The Linux build is compiled via CI and has not been manually tested yet — bug reports from Linux users are very welcome.
 
 ### Keyframe Animation & Interactive Preview
 - **Keyframes with Easing:** Animate clip properties over time with `Linear`, `Ease In`, `Ease Out`, and `Ease In/Out` curves, plus timeline keyframe markers and Inspector navigation (Previous / Next / Add / Remove).
@@ -36,6 +37,6 @@ A major feature release bringing **Linux x64 builds**, **keyframe animation**, *
 1. Download `YuiCut-v1.1.0-windows-x64.zip`.
 2. Extract anywhere and run `YuiCut.exe` (bundles `bin/ffmpeg.exe` and `bin/ffprobe.exe`).
 
-### Linux x64
+### Linux x64 *(Experimental / Untested)*
 1. Ensure `ffmpeg` and `ffprobe` are installed in your `PATH`.
 2. Download and extract `YuiCut-v1.1.0-linux-x64.tar.gz`, then run `./YuiCut`.
